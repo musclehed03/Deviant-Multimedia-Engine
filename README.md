@@ -1,3 +1,7 @@
+[![Title card](title-card.png)](https://github.com/musclehed03)
+
+[github.com/musclehed03](https://github.com/musclehed03) · [dollhousedeviants.com](https://dollhousedeviants.com)
+
 # Deviant Audio Engine
 
 Standalone GPL-3.0-only Rust `cdylib`/`rlib` with a C ABI for Windows WASAPI
