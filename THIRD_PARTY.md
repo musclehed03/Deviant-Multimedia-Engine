@@ -19,6 +19,24 @@ are rejected. Symphonia AAC profile/container support is limited by that
 upstream implementation (AAC-LC in MP4/M4A is covered by our fixture).
 Unsupported profiles return errors, never substitute another decoder.
 
+Streaming resampling (Build 4) uses `rubato` 5.1.1 (MIT OR Apache-2.0),
+a pure-Rust asynchronous sinc resampler with antialiasing, a chunk/streaming
+API, a realtime-safe no-alloc processing path, and on-the-fly ratio adjustment
+(needed later for tempo execution). It was chosen over libsoxr/samplerate C
+bindings, which carry LGPL terms plus a native build chain and Android
+cross-compile pain. 256-tap BlackmanHarris2 sinc, automatic cutoff,
+oversampling 256, cubic interpolation, f64 internal precision.
+New transitive dependencies, all permissive and GPL-compatible (no LGPL, no
+native code): audioadapter 5.0.0, audioadapter-buffers 5.2.0,
+audioadapter-sample 5.2.0 (all MIT OR Apache-2.0), audio-codec-algorithms
+0.8.1 (0BSD OR Apache-2.0), num-traits 0.2.19, num-complex 0.4.6, num-integer
+0.1.47 (all MIT OR Apache-2.0), realfft 3.5.1 (MIT), rustfft 6.4.1 (MIT OR
+Apache-2.0), primal-check 0.3.4, strength_reduce 0.2.4, transpose 0.2.3 (all
+MIT OR Apache-2.0), visibility 0.1.1 (Zlib OR MIT OR Apache-2.0),
+windowfunctions 0.1.1 (MIT), plus build-only proc-macro2/quote/syn
+(MIT OR Apache-2.0), unicode-ident ((MIT OR Apache-2.0) AND Unicode-3.0) and
+autocfg (Apache-2.0 OR MIT). Exact versions are pinned in Cargo.lock.
+
 Other direct dependencies: serde and serde_json (MIT OR Apache-2.0), wasapi
 (MIT). Cargo.lock pins the full dependency graph. Include upstream license and
 notice texts and corresponding source as required when distributing binaries.

@@ -41,9 +41,11 @@ DAE_API int32_t dae_decode_open(uint64_t handle, const char *local_path);
 DAE_API int32_t dae_decode_read(uint64_t handle, float *out,
     size_t capacity_samples, size_t *written_frames);
 DAE_API int32_t dae_decode_close(uint64_t handle);
-/* Offline only: do not reset this interpolator independently on streaming
- * chunks. Supply the complete clip; maximum 16M input/output samples.
- * No antialias filter; downsampling can alias. Prefer opening at source rate. */
+/* Offline only: do not run this independently on streaming chunks; feed
+ * mismatched rates through dae_feed_frames instead, which converts them with
+ * the streaming sinc resampler (see capabilities "resample"). Supply the
+ * complete clip; maximum 16M input/output samples. No antialias filter;
+ * downsampling can alias. Prefer opening at source rate. */
 DAE_API int32_t dae_resample(const float *input, size_t sample_count,
     uint32_t source_rate, uint32_t target_rate, uint16_t channels,
     float *out, size_t capacity_samples, size_t *written_samples);

@@ -5,6 +5,7 @@ use crate::{
     decode::{self, NativeDecoder},
     dsp::{BandSpec, BandType, DspProcessor, REFERENCE_SAMPLE_RATE},
     output::{Format, SharedQueue, StreamStatus},
+    resample::StreamingResampler,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -145,6 +146,11 @@ struct Engine {
     gain_db: Option<f64>,
     mix_plan: Option<MixPlan>,
     dsp: DspProcessor,
+    /// Streaming sinc resampler. Present only while a non-identity
+    /// rate conversion is really in the feed path (source rate !=
+    /// negotiated output rate, channels equal). Matched rates take
+    /// exactly the pre-Build-4 path with no resampler involved.
+    resampler: Option<StreamingResampler>,
 }
 impl Default for Engine {
     fn default() -> Self {
@@ -157,6 +163,7 @@ impl Default for Engine {
             gain_db: None,
             mix_plan: None,
             dsp: DspProcessor::new(),
+            resampler: None,
         }
     }
 }
@@ -214,6 +221,9 @@ impl Engine {
 }
 impl Engine {
     fn close(&mut self) {
+        // Closing discards queued audio and any sub-chunk remainder
+        // buffered in the resampler: the stream stops immediately.
+        self.resampler = None;
         if let Some(q) = &self.queue {
             q.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
         }
@@ -433,22 +443,80 @@ pub unsafe extern "C" fn dae_feed_frames(
             // Non-finite inputs are replaced with silence by the
             // processor, so they can neither poison delay state nor
             // trip the queue's finite-PCM check.
-            if e.dsp.is_active() && e.queue.is_some() {
-                let mut block = pcm.to_vec();
-                e.dsp.process(&mut block, rate, channels as usize);
-                e.queue
-                    .as_ref()
-                    .ok_or("no output stream")?
+            //
+            // Rate conversion (Build 4) sits in this path ONLY when
+            // the fed rate differs from the negotiated output rate
+            // with equal channel counts: DSP runs first at the source
+            // rate, then the streaming sinc resampler converts to the
+            // output rate. Matched rates take exactly the path above
+            // with no resampler involved, and channel mismatches keep
+            // the historical queue error (never silently converted).
+            let queue = e.queue.clone().ok_or("no output stream")?;
+            let (out_rate, out_channels) = {
+                let q = queue
                     .lock()
-                    .map_err(|_| "output queue poisoned".to_string())?
-                    .feed(&block, rate, channels)
+                    .map_err(|_| "output queue poisoned".to_string())?;
+                let f = q.status.format.ok_or("no stream")?;
+                (f.sample_rate, f.channels)
+            };
+            if rate == out_rate && channels == out_channels {
+                e.resampler = None;
+                if e.dsp.is_active() {
+                    let mut block = pcm.to_vec();
+                    e.dsp.process(&mut block, rate, channels as usize);
+                    queue
+                        .lock()
+                        .map_err(|_| "output queue poisoned".to_string())?
+                        .feed(&block, rate, channels)
+                } else {
+                    queue
+                        .lock()
+                        .map_err(|_| "output queue poisoned".to_string())?
+                        .feed(pcm, rate, channels)
+                }
+            } else if channels != out_channels {
+                // Not a rate conversion: today's exact behaviour and
+                // error, resampler untouched.
+                if e.dsp.is_active() {
+                    let mut block = pcm.to_vec();
+                    e.dsp.process(&mut block, rate, channels as usize);
+                    queue
+                        .lock()
+                        .map_err(|_| "output queue poisoned".to_string())?
+                        .feed(&block, rate, channels)
+                } else {
+                    queue
+                        .lock()
+                        .map_err(|_| "output queue poisoned".to_string())?
+                        .feed(pcm, rate, channels)
+                }
             } else {
-                e.queue
-                    .as_ref()
-                    .ok_or("no output stream")?
-                    .lock()
-                    .map_err(|_| "output queue poisoned".to_string())?
-                    .feed(pcm, rate, channels)
+                let key_ok = matches!(&e.resampler, Some(r)
+                    if r.input_rate() == rate
+                        && r.output_rate() == out_rate
+                        && r.channels() == channels as usize
+                        && r.is_active());
+                if !key_ok {
+                    e.resampler = Some(StreamingResampler::new(rate, out_rate, channels as usize)?);
+                }
+                let resampler = e.resampler.as_mut().expect("resampler just installed");
+                // An empty conversion result (sub-chunk buffering) feeds
+                // nothing; Queue::feed accepts the empty slice.
+                if e.dsp.is_active() {
+                    let mut block = pcm.to_vec();
+                    e.dsp.process(&mut block, rate, channels as usize);
+                    let converted = resampler.process_block(&block)?;
+                    queue
+                        .lock()
+                        .map_err(|_| "output queue poisoned".to_string())?
+                        .feed(&converted, out_rate, out_channels)
+                } else {
+                    let converted = resampler.process_block(pcm)?;
+                    queue
+                        .lock()
+                        .map_err(|_| "output queue poisoned".to_string())?
+                        .feed(&converted, out_rate, out_channels)
+                }
             }
         })
     })
@@ -501,6 +569,12 @@ pub extern "C" fn dae_decode_close(id: u64) -> i32 {
         })
     })
 }
+/// Offline linear interpolation for complete clips. For streaming, prefer the
+/// feed path: `dae_feed_frames` accepts a source rate different from the
+/// negotiated output rate and converts it with the streaming sinc resampler
+/// (`crate::resample`, antialiased, queryable via the capabilities
+/// `resample` object). This offline helper stays linear without an
+/// antialias filter; do not run it independently on streaming chunks.
 /// # Safety
 /// Input and output buffers must address their declared numbers of f32 values
 /// and must not overlap; `written_samples` must be writable and separate.
@@ -623,6 +697,31 @@ pub unsafe extern "C" fn dae_capabilities_json(
             // dsp_active.
             let dsp_active = e.dsp.is_active();
             let eq_bands_applied = e.dsp.realised_bands(e.dsp_rate());
+            // Build 4: queryable resampler state for host controls.
+            // `active` is true ONLY while a non-identity conversion is
+            // really in the feed path. When inactive the rates report
+            // the stream's real rate and latency is 0.
+            let (resample_active, resample_in, resample_out, resample_latency) = match &e.resampler
+            {
+                Some(r) if r.is_active() => {
+                    (true, r.input_rate(), r.output_rate(), r.latency_frames())
+                }
+                _ => {
+                    let sr = e
+                        .queue
+                        .as_ref()
+                        .and_then(|q| {
+                            q.lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .status
+                                .format
+                                .map(|f| f.sample_rate)
+                        })
+                        .or_else(|| e.last_stream.format.map(|f| f.sample_rate))
+                        .unwrap_or(0);
+                    (false, sr, sr, 0)
+                }
+            };
             let value = json!({
                 "abi_version":1,
                 "hardware_output_available":cfg!(windows) || cfg!(all(target_os = "linux", feature = "pipewire-backend")),
@@ -641,6 +740,12 @@ pub unsafe extern "C" fn dae_capabilities_json(
                     "mix_plan":e.mix_plan,
                     "dsp_active":dsp_active,
                     "eq_bands_applied":eq_bands_applied
+                },
+                "resample":{
+                    "active":resample_active,
+                    "input_rate":resample_in,
+                    "output_rate":resample_out,
+                    "latency_frames":resample_latency
                 }
             });
             Ok(copy_text(&value.to_string(), out, capacity))
@@ -1143,6 +1248,112 @@ mod tests {
             );
         }
         assert_eq!(queued_samples(id), input);
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn resample_caps_inactive_at_matched_rates() {
+        let id = dae_init();
+        with_engine(id, |e| {
+            e.queue = Some(mock_queue(48000, 2));
+            Ok(())
+        })
+        .unwrap();
+        let v = caps(id);
+        assert_eq!(v["resample"]["active"], false);
+        assert_eq!(v["resample"]["input_rate"], 48000);
+        assert_eq!(v["resample"]["output_rate"], 48000);
+        assert_eq!(v["resample"]["latency_frames"], 0);
+        // Existing capabilities fields are unchanged by the addition.
+        assert_eq!(v["abi_version"], 1);
+        assert_eq!(v["seam"]["dsp_active"], false);
+        assert_eq!(v["stream"]["format"]["sample_rate"], 48000);
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn resample_feed_path_converts_and_reports() {
+        let id = dae_init();
+        with_engine(id, |e| {
+            e.queue = Some(mock_queue(48000, 2));
+            Ok(())
+        })
+        .unwrap();
+        // One second of 1 kHz sine at the track rate into a 48 kHz stream.
+        let frames = 44100usize;
+        let mut input = vec![0.0f32; frames * 2];
+        for f in 0..frames {
+            let s = (0.4 * (2.0 * std::f64::consts::PI * 1000.0 * f as f64 / 44100.0).sin()) as f32;
+            input[f * 2] = s;
+            input[f * 2 + 1] = s;
+        }
+        unsafe {
+            assert_eq!(
+                dae_feed_frames(id, input.as_ptr(), input.len(), 44100, 2),
+                0
+            );
+        }
+        let v = caps(id);
+        assert_eq!(v["resample"]["active"], true);
+        assert_eq!(v["resample"]["input_rate"], 44100);
+        assert_eq!(v["resample"]["output_rate"], 48000);
+        assert!(v["resample"]["latency_frames"].as_u64().unwrap() > 0);
+        let queued = queued_samples(id);
+        let queued_frames = queued.len() / 2;
+        // Full conversion lands near 48000 frames; the sub-chunk
+        // remainder stays buffered in the resampler (no FFI flush in
+        // this build), so accept anything past 46000.
+        assert!(
+            (46000..=48000).contains(&queued_frames),
+            "queued {queued_frames}"
+        );
+        assert!(queued.iter().any(|x| x.abs() > 0.1));
+        // Channel mismatch is never silently converted: same error as before.
+        unsafe {
+            assert_eq!(
+                dae_feed_frames(id, input.as_ptr(), input.len(), 44100, 1),
+                -1
+            );
+        }
+        // Matched rates park the resampler and report inactive again.
+        let mut native = vec![0.0f32; 4800 * 2];
+        for f in 0..4800 {
+            let s = (0.4 * (2.0 * std::f64::consts::PI * 440.0 * f as f64 / 48000.0).sin()) as f32;
+            native[f * 2] = s;
+            native[f * 2 + 1] = s;
+        }
+        unsafe {
+            assert_eq!(
+                dae_feed_frames(id, native.as_ptr(), native.len(), 48000, 2),
+                0
+            );
+        }
+        let v = caps(id);
+        assert_eq!(v["resample"]["active"], false);
+        assert_eq!(v["resample"]["input_rate"], 48000);
+        assert_eq!(v["resample"]["output_rate"], 48000);
+        assert_eq!(v["resample"]["latency_frames"], 0);
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn resample_small_block_buffers_without_error() {
+        // A sub-chunk feed converts nothing yet but installs the path.
+        let id = dae_init();
+        with_engine(id, |e| {
+            e.queue = Some(mock_queue(48000, 1));
+            Ok(())
+        })
+        .unwrap();
+        let input = vec![0.1f32; 100];
+        unsafe {
+            assert_eq!(
+                dae_feed_frames(id, input.as_ptr(), input.len(), 44100, 1),
+                0
+            );
+        }
+        let v = caps(id);
+        assert_eq!(v["resample"]["active"], true);
+        assert_eq!(v["resample"]["input_rate"], 44100);
+        assert_eq!(v["resample"]["output_rate"], 48000);
+        assert_eq!(queued_samples(id).len(), 0);
         assert_eq!(dae_shutdown(id), 0);
     }
     #[test]

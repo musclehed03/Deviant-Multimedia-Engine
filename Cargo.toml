@@ -23,6 +23,9 @@ opus-decoder = "0.1.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 symphonia = { version = "0.5.5", default-features = false, features = ["aac", "flac", "isomp4", "ogg", "pcm", "wav"] }
+# Streaming resampler (Build 4): async sinc with antialiasing, chunk API,
+# ratio adjustable on the fly. Pure Rust; see THIRD_PARTY.md.
+rubato = "5.1.1"
 # Unconditional (not target-gated) so the feature resolver never sees
 # a missing dep on other platforms; it is only *built* when the
 # feature is enabled, so default builds need no system libraries.

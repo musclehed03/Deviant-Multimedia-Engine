@@ -277,6 +277,8 @@ impl NativeDecoder {
 }
 
 /// Explicit offline linear interpolation. For playback prefer opening at source rate.
+/// For streaming, prefer the feed-path converter (`crate::resample`): it is
+/// antialiased and sample-aligned, while this helper is not.
 /// This changes samples and is not a mastering-quality bandlimited resampler.
 pub fn resample(
     samples: &[f32],

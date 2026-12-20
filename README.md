@@ -112,12 +112,17 @@ and final granule trim, and rejects chained/multiplexed streams. Its float API
 internally uses 16-bit PCM, which is explicitly reported. Decoder support is
 not a promise to support every profile/container. Failed packets are errors.
 
-Prefer opening output at the track rate. Mismatched rate/channels are rejected
-by feed. `dae_resample` provides optional **offline linear interpolation** for
-complete clips, limited to 16M input/output samples. It has no antialias filter;
-downsampling can alias. Do not run it independently on streaming chunks. A
-production quality streaming resampler is outside this initial implementation.
-AAC priming/padding may remain; seamless AAC transitions are not promised.
+Prefer opening output at the track rate. Feeding a rate different from the
+negotiated output rate (same channel count) converts it in the feed path with
+the streaming sinc resampler (`src/resample.rs`: 256-tap BlackmanHarris2,
+antialiased, f64; queryable via the capabilities `resample` object with
+`active`, `input_rate`, `output_rate` and `latency_frames`). Channel mismatches
+are still rejected, never silently converted. `dae_resample` provides optional
+**offline linear interpolation** for complete clips, limited to 16M
+input/output samples. It has no antialias filter; downsampling can alias. Do
+not run it independently on streaming chunks — use the feed-path streaming
+resampler instead. AAC priming/padding may remain; seamless AAC transitions
+are not promised.
 
 **Licensing question:** Symphonia is MPL-2.0, not permissive. It is retained as
 the requested decoder choice, with its GPL combination and redistribution
