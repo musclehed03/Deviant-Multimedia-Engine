@@ -5,6 +5,7 @@ use crate::{
     decode::{self, NativeDecoder},
     output::{Format, SharedQueue, StreamStatus},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     cell::RefCell,
@@ -16,12 +17,113 @@ use std::{
     thread::JoinHandle,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum EqBandType {
+    Peak,
+    LowShelf,
+    HighShelf,
+    LowPass,
+    HighPass,
+    Notch,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct EqBand {
+    frequency: f64,
+    gain: f64,
+    q: f64,
+    #[serde(rename = "type")]
+    band_type: EqBandType,
+    #[serde(default = "eq_enabled_default")]
+    enabled: bool,
+}
+fn eq_enabled_default() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct EqCurve {
+    preamp: f64,
+    bands: Vec<EqBand>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum MixCurve {
+    EqualPower,
+    EqualGain,
+    Linear,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct MixPlan {
+    duration_ms: u64,
+    curve: MixCurve,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tempo_ratio: Option<f64>,
+}
+
+fn parse_eq_curve(s: &str) -> Result<EqCurve, String> {
+    let curve: EqCurve =
+        serde_json::from_str(s).map_err(|e| format!("malformed EQ curve JSON: {e}"))?;
+    if !curve.preamp.is_finite() || !(-24.0..=24.0).contains(&curve.preamp) {
+        return Err("preamp out of range -24..24".into());
+    }
+    if curve.bands.len() > 31 {
+        return Err("too many EQ bands: at most 31".into());
+    }
+    for (i, b) in curve.bands.iter().enumerate() {
+        if !b.frequency.is_finite() || !(20.0..=20000.0).contains(&b.frequency) {
+            return Err(format!("EQ band {i} frequency out of range 20..20000"));
+        }
+        // Gain limits apply to every band type; non-gain types (low/high
+        // pass, notch) accept and store the given gain as-is.
+        if !b.gain.is_finite() || !(-24.0..=24.0).contains(&b.gain) {
+            return Err(format!("EQ band {i} gain out of range -24..24"));
+        }
+        if !b.q.is_finite() || !(0.1..=20.0).contains(&b.q) {
+            return Err(format!("EQ band {i} q out of range 0.1..20"));
+        }
+    }
+    Ok(curve)
+}
+
+fn parse_gain(s: &str) -> Result<f64, String> {
+    #[derive(Deserialize)]
+    struct GainInput {
+        gain_db: f64,
+    }
+    let g: GainInput = serde_json::from_str(s).map_err(|e| format!("malformed gain JSON: {e}"))?;
+    if !g.gain_db.is_finite() || !(-24.0..=24.0).contains(&g.gain_db) {
+        return Err("gain_db out of range -24..24".into());
+    }
+    Ok(g.gain_db)
+}
+
+fn parse_mix_plan(s: &str) -> Result<MixPlan, String> {
+    let plan: MixPlan =
+        serde_json::from_str(s).map_err(|e| format!("malformed mix plan JSON: {e}"))?;
+    if plan.duration_ms == 0 {
+        return Err("duration_ms must be > 0".into());
+    }
+    if let Some(t) = plan.tempo_ratio {
+        if !t.is_finite() || !(0.5..=2.0).contains(&t) {
+            return Err("tempo_ratio out of range 0.5..2.0".into());
+        }
+    }
+    Ok(plan)
+}
+
 #[derive(Default)]
 struct Engine {
     queue: Option<SharedQueue>,
     worker: Option<JoinHandle<()>>,
     decoder: Option<NativeDecoder>,
     last_stream: StreamStatus,
+    eq: Option<EqCurve>,
+    gain_db: Option<f64>,
+    mix_plan: Option<MixPlan>,
 }
 impl Engine {
     fn close(&mut self) {
@@ -326,6 +428,48 @@ pub unsafe extern "C" fn dae_resample(
     })
 }
 /// # Safety
+/// `json_utf8_ptr` must address a NUL-terminated UTF-8 JSON EQ curve document.
+/// Stores the validated plan on the handle; no DSP is applied to audio.
+#[no_mangle]
+pub unsafe extern "C" fn dae_apply_eq_json(id: u64, json_utf8_ptr: *const c_char) -> i32 {
+    status(|| {
+        let s = text(json_utf8_ptr)?.to_owned();
+        let curve = parse_eq_curve(&s)?;
+        with_engine(id, |e| {
+            e.eq = Some(curve);
+            Ok(())
+        })
+    })
+}
+/// # Safety
+/// `json_utf8_ptr` must address a NUL-terminated UTF-8 JSON gain document.
+/// Stores the validated plan on the handle; no DSP is applied to audio.
+#[no_mangle]
+pub unsafe extern "C" fn dae_set_gain_json(id: u64, json_utf8_ptr: *const c_char) -> i32 {
+    status(|| {
+        let s = text(json_utf8_ptr)?.to_owned();
+        let gain = parse_gain(&s)?;
+        with_engine(id, |e| {
+            e.gain_db = Some(gain);
+            Ok(())
+        })
+    })
+}
+/// # Safety
+/// `json_utf8_ptr` must address a NUL-terminated UTF-8 JSON mix plan document.
+/// Stores the validated plan record on the handle; nothing is executed.
+#[no_mangle]
+pub unsafe extern "C" fn dae_set_mix_plan_json(id: u64, json_utf8_ptr: *const c_char) -> i32 {
+    status(|| {
+        let s = text(json_utf8_ptr)?.to_owned();
+        let plan = parse_mix_plan(&s)?;
+        with_engine(id, |e| {
+            e.mix_plan = Some(plan);
+            Ok(())
+        })
+    })
+}
+/// # Safety
 /// `out` must be null or writable for `capacity` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn dae_capabilities_json(
@@ -340,6 +484,10 @@ pub unsafe extern "C" fn dae_capabilities_json(
                 .as_ref()
                 .map(|q| q.lock().unwrap_or_else(|p| p.into_inner()).snapshot())
                 .unwrap_or_else(|| e.last_stream.clone());
+            let eq_band_count = e.eq.as_ref().map_or(0, |c| c.bands.len());
+            let eq_flat = e.eq.as_ref().is_none_or(|c| {
+                c.preamp == 0.0 && c.bands.iter().filter(|b| b.enabled).all(|b| b.gain == 0.0)
+            });
             let value = json!({
                 "abi_version":1,"hardware_output_available":cfg!(windows),
                 "supported_decoders":["aac-lc","flac","ogg-opus-family-0","pcm"],
@@ -348,7 +496,17 @@ pub unsafe extern "C" fn dae_capabilities_json(
                 "sample_conversion":"interleaved f32 to negotiated PCM; integer output is rounded and clipped",
                 "rate_policy":"source rate required; caller can explicitly resample offline",
                 "delivery_verification":"unverified",
-                "resampler":"offline linear interpolation; no antialias filter"
+                "resampler":"offline linear interpolation; no antialias filter",
+                "seam":{
+                    "eq_band_count":eq_band_count,
+                    "eq_flat":eq_flat,
+                    "gain_db":e.gain_db,
+                    "mix_plan":e.mix_plan,
+                    // HONESTY: this build only stores and validates EQ/gain/mix
+                    // plans; no DSP is applied to audio, so dsp_active is
+                    // ALWAYS false.
+                    "dsp_active":false
+                }
             });
             Ok(copy_text(&value.to_string(), out, capacity))
         })
@@ -460,5 +618,222 @@ mod tests {
             assert!(!q.status.exclusive);
         }
         assert_eq!(dae_shutdown(id), 0);
+    }
+    fn caps(id: u64) -> serde_json::Value {
+        unsafe {
+            let size = dae_capabilities_json(id, std::ptr::null_mut(), 0);
+            assert!(size > 1);
+            let mut bytes = vec![0u8; size];
+            assert_eq!(
+                dae_capabilities_json(id, bytes.as_mut_ptr().cast(), size),
+                size
+            );
+            serde_json::from_slice(&bytes[..size - 1]).unwrap()
+        }
+    }
+    fn apply(id: u64, json: &str) -> i32 {
+        let c = CString::new(json).unwrap();
+        unsafe { dae_apply_eq_json(id, c.as_ptr()) }
+    }
+    fn set_gain(id: u64, json: &str) -> i32 {
+        let c = CString::new(json).unwrap();
+        unsafe { dae_set_gain_json(id, c.as_ptr()) }
+    }
+    fn set_mix(id: u64, json: &str) -> i32 {
+        let c = CString::new(json).unwrap();
+        unsafe { dae_set_mix_plan_json(id, c.as_ptr()) }
+    }
+    const VALID_EQ: &str = r#"{"preamp": -3.5, "bands": [
+        {"frequency": 1000.0, "gain": 3.0, "q": 1.0, "type": "PEAK", "enabled": true},
+        {"frequency": 100.0, "gain": -2.0, "q": 0.7, "type": "LOW_SHELF"}]}"#;
+    #[test]
+    fn seam_eq_valid_accepted_and_reflected() {
+        let id = dae_init();
+        assert_eq!(apply(id, VALID_EQ), 0);
+        let v = caps(id);
+        assert_eq!(v["seam"]["eq_band_count"], 2);
+        assert_eq!(v["seam"]["eq_flat"], false);
+        assert_eq!(v["seam"]["dsp_active"], false);
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn seam_eq_enabled_defaults_true() {
+        let id = dae_init();
+        assert_eq!(
+            apply(
+                id,
+                r#"{"preamp": 0.0, "bands": [{"frequency": 1000.0, "gain": 3.0, "q": 1.0, "type": "PEAK"}]}"#
+            ),
+            0
+        );
+        let v = caps(id);
+        assert_eq!(v["seam"]["eq_band_count"], 1);
+        assert_eq!(v["seam"]["eq_flat"], false);
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn seam_eq_malformed_rejected_and_prior_preserved() {
+        let id = dae_init();
+        assert_eq!(apply(id, VALID_EQ), 0);
+        assert_eq!(apply(id, "{not json"), -1);
+        assert_eq!(apply(id, r#"{"preamp": 0.0}"#), -1);
+        let v = caps(id);
+        assert_eq!(v["seam"]["eq_band_count"], 2);
+        assert_eq!(v["seam"]["eq_flat"], false);
+        unsafe {
+            assert!(dae_last_error(std::ptr::null_mut(), 0) > 1);
+        }
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn seam_eq_band_limit_rejected() {
+        let id = dae_init();
+        let mut bands = String::from("[");
+        for i in 0..32 {
+            if i > 0 {
+                bands.push(',');
+            }
+            bands.push_str(
+                r#"{"frequency": 1000.0, "gain": 0.0, "q": 1.0, "type": "PEAK", "enabled": true}"#,
+            );
+        }
+        bands.push(']');
+        let json = format!(r#"{{"preamp": 0.0, "bands": {bands}}}"#);
+        assert_eq!(apply(id, &json), -1);
+        assert_eq!(caps(id)["seam"]["eq_band_count"], 0);
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn seam_eq_ranges_rejected() {
+        let id = dae_init();
+        for bad in [
+            r#"{"preamp": 30.0, "bands": []}"#,
+            r#"{"preamp": -25.0, "bands": []}"#,
+            r#"{"preamp": 0.0, "bands": [{"frequency": 10.0, "gain": 0.0, "q": 1.0, "type": "PEAK"}]}"#,
+            r#"{"preamp": 0.0, "bands": [{"frequency": 30000.0, "gain": 0.0, "q": 1.0, "type": "PEAK"}]}"#,
+            r#"{"preamp": 0.0, "bands": [{"frequency": 1000.0, "gain": 30.0, "q": 1.0, "type": "PEAK"}]}"#,
+            r#"{"preamp": 0.0, "bands": [{"frequency": 1000.0, "gain": 0.0, "q": 0.01, "type": "PEAK"}]}"#,
+            r#"{"preamp": 0.0, "bands": [{"frequency": 1000.0, "gain": 0.0, "q": 100.0, "type": "PEAK"}]}"#,
+        ] {
+            assert_eq!(apply(id, bad), -1, "{bad}");
+        }
+        assert_eq!(caps(id)["seam"]["eq_band_count"], 0);
+        assert_eq!(caps(id)["seam"]["eq_flat"], true);
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn seam_eq_unknown_type_rejected() {
+        let id = dae_init();
+        assert_eq!(
+            apply(
+                id,
+                r#"{"preamp": 0.0, "bands": [{"frequency": 1000.0, "gain": 0.0, "q": 1.0, "type": "BAND_PASS"}]}"#
+            ),
+            -1
+        );
+        assert_eq!(caps(id)["seam"]["eq_band_count"], 0);
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn seam_eq_flat_detection() {
+        let id = dae_init();
+        let v = caps(id);
+        assert_eq!(v["seam"]["eq_band_count"], 0);
+        assert_eq!(v["seam"]["eq_flat"], true);
+        assert!(v["seam"]["gain_db"].is_null());
+        assert!(v["seam"]["mix_plan"].is_null());
+        assert_eq!(
+            apply(
+                id,
+                r#"{"preamp": 0.0, "bands": [
+                {"frequency": 100.0, "gain": 0.0, "q": 1.0, "type": "LOW_PASS"},
+                {"frequency": 5000.0, "gain": 6.0, "q": 1.0, "type": "PEAK", "enabled": false}]}"#
+            ),
+            0
+        );
+        assert_eq!(caps(id)["seam"]["eq_flat"], true);
+        assert_eq!(
+            apply(
+                id,
+                r#"{"preamp": 0.0, "bands": [
+                {"frequency": 100.0, "gain": 0.5, "q": 1.0, "type": "LOW_PASS"}]}"#
+            ),
+            0
+        );
+        assert_eq!(caps(id)["seam"]["eq_flat"], false);
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn seam_gain_set_and_range() {
+        let id = dae_init();
+        assert_eq!(set_gain(id, r#"{"gain_db": 6.0}"#), 0);
+        assert_eq!(caps(id)["seam"]["gain_db"], 6.0);
+        assert_eq!(set_gain(id, r#"{"gain_db": 30.0}"#), -1);
+        assert_eq!(set_gain(id, r#"{"gain_db": -30.0}"#), -1);
+        assert_eq!(set_gain(id, "oops"), -1);
+        assert_eq!(caps(id)["seam"]["gain_db"], 6.0);
+        assert_eq!(set_gain(id, r#"{"gain_db": -24.0}"#), 0);
+        assert_eq!(caps(id)["seam"]["gain_db"], -24.0);
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn seam_mix_plan_set_and_ranges() {
+        let id = dae_init();
+        assert_eq!(
+            set_mix(id, r#"{"duration_ms": 1000, "curve": "EQUAL_POWER"}"#),
+            0
+        );
+        let v = caps(id);
+        assert_eq!(v["seam"]["mix_plan"]["duration_ms"], 1000);
+        assert_eq!(v["seam"]["mix_plan"]["curve"], "EQUAL_POWER");
+        assert_eq!(v["seam"]["dsp_active"], false);
+        assert_eq!(
+            set_mix(
+                id,
+                r#"{"duration_ms": 500, "curve": "LINEAR", "tempo_ratio": 1.5}"#
+            ),
+            0
+        );
+        assert_eq!(caps(id)["seam"]["mix_plan"]["tempo_ratio"], 1.5);
+        for bad in [
+            r#"{"duration_ms": 0, "curve": "EQUAL_POWER"}"#,
+            r#"{"duration_ms": 100, "curve": "LOG"}"#,
+            r#"{"duration_ms": 100, "curve": "EQUAL_GAIN", "tempo_ratio": 0.1}"#,
+            r#"{"duration_ms": 100, "curve": "EQUAL_GAIN", "tempo_ratio": 3.0}"#,
+            "broken",
+        ] {
+            assert_eq!(set_mix(id, bad), -1, "{bad}");
+        }
+        assert_eq!(caps(id)["seam"]["mix_plan"]["duration_ms"], 500);
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn seam_dsp_active_always_false() {
+        let id = dae_init();
+        assert_eq!(caps(id)["seam"]["dsp_active"], false);
+        assert_eq!(apply(id, VALID_EQ), 0);
+        assert_eq!(set_gain(id, r#"{"gain_db": 3.0}"#), 0);
+        assert_eq!(
+            set_mix(id, r#"{"duration_ms": 250, "curve": "EQUAL_GAIN"}"#),
+            0
+        );
+        assert_eq!(caps(id)["seam"]["dsp_active"], false);
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn seam_invalid_handle_rejected() {
+        let id = dae_init();
+        assert_eq!(dae_shutdown(id), 0);
+        assert_eq!(apply(id, VALID_EQ), -1);
+        assert_eq!(set_gain(id, r#"{"gain_db": 1.0}"#), -1);
+        assert_eq!(
+            set_mix(id, r#"{"duration_ms": 100, "curve": "LINEAR"}"#),
+            -1
+        );
+        unsafe {
+            assert_eq!(dae_apply_eq_json(id, std::ptr::null()), -1);
+            assert_eq!(dae_set_gain_json(id, std::ptr::null()), -1);
+            assert_eq!(dae_set_mix_plan_json(id, std::ptr::null()), -1);
+        }
     }
 }

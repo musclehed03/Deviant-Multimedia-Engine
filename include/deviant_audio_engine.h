@@ -48,6 +48,22 @@ DAE_API int32_t dae_resample(const float *input, size_t sample_count,
     uint32_t source_rate, uint32_t target_rate, uint16_t channels,
     float *out, size_t capacity_samples, size_t *written_samples);
 DAE_API size_t dae_capabilities_json(uint64_t handle, char *out, size_t capacity);
+/* Mock DSP seam (plan storage only; no DSP is applied to audio). Each takes a
+ * NUL-terminated UTF-8 JSON document, validates it against Flow's limits and
+ * stores it on the handle, replacing any previous value. 0 = success,
+ * -1 = failure with dae_last_error on the same thread; a failed call leaves
+ * any previously stored value untouched. */
+/* EqCurve: {"preamp": <-24..24>, "bands": [{"frequency": <20..20000>,
+ * "gain": <-24..24>, "q": <0.1..20>, "type":
+ * "PEAK"|"LOW_SHELF"|"HIGH_SHELF"|"LOW_PASS"|"HIGH_PASS"|"NOTCH",
+ * "enabled": <bool, defaults true>}]}; at most 31 bands. */
+DAE_API int32_t dae_apply_eq_json(uint64_t handle, const char *json_utf8_ptr);
+/* Gain: {"gain_db": <-24..24>}. */
+DAE_API int32_t dae_set_gain_json(uint64_t handle, const char *json_utf8_ptr);
+/* Mix plan record (nothing is executed): {"duration_ms": <u64, >0>,
+ * "curve": "EQUAL_POWER"|"EQUAL_GAIN"|"LINEAR",
+ * "tempo_ratio": <optional 0.5..2.0>}. */
+DAE_API int32_t dae_set_mix_plan_json(uint64_t handle, const char *json_utf8_ptr);
 #ifdef __cplusplus
 }
 #endif
