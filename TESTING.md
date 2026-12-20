@@ -1,4 +1,7 @@
-# Windows 11 USB DAC playback test
+> Legacy note: this Windows USB DAC procedure is legacy. The engine (now
+> Deviant Multimedia Engine) is developed for Linux/Android going forward.
+
+# Windows 11 USB DAC playback test (legacy)
 
 Use a terminal in this repository's root with a working Windows Rust + Cargo
 toolchain. No Python, FFmpeg, test framework, or separate DLL setup is needed.

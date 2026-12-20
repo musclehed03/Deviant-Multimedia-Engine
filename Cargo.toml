@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.87"
 license = "GPL-3.0-only"
-description = "Standalone native decoding and Windows exclusive audio output"
+description = "Standalone Rust engine for native decoding and audio output; Linux (PipeWire) and Android targets going forward, WASAPI exclusive output as the legacy Windows backend"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

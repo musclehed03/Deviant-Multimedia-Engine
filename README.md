@@ -2,12 +2,16 @@
 
 [github.com/musclehed03](https://github.com/musclehed03) · [dollhousedeviants.com](https://dollhousedeviants.com)
 
-# Deviant Audio Engine
+# Deviant Multimedia Engine
 
-Standalone GPL-3.0-only Rust `cdylib`/`rlib` with a C ABI for Windows WASAPI
-exclusive output and native local-file decode. No UI, installer, network calls,
-telemetry, accounts, or Flow-Tube code. A future Tauri host can load this library;
-no host integration is included here.
+Standalone GPL-3.0-only Rust `cdylib`/`rlib` engine for native decoding and
+audio output, with a C ABI and native local-file decode. No UI, installer,
+network calls, telemetry, accounts, or Flow-Tube code. A future Tauri host can
+load this library; no host integration is included here. Linux (PipeWire) and
+Android are the target platforms going forward; WASAPI exclusive output is the
+existing legacy Windows backend. Hardware output still only exists in the
+WASAPI backend; on Linux it reports unavailable — no PipeWire backend exists
+yet.
 
 ## Build and test
 
