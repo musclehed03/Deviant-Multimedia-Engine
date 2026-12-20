@@ -20,3 +20,20 @@ jobs:
         with:
           python-version: '3.x'
       - run: python examples/ffi_smoke.py
+  pipewire:
+    # Separate small job (not part of the matrix above): the Linux
+    # PipeWire backend behind the non-default `pipewire-backend`
+    # feature. Installs the system dev packages, then runs the same
+    # gates with the feature enabled.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev clang
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets --features pipewire-backend -- -D warnings
+      - run: cargo test --locked --all-targets --features pipewire-backend
+      - run: cargo build --locked --release --features pipewire-backend
+      - run: cargo build --locked --release --features pipewire-backend --example pipewire_playback

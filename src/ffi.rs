@@ -332,7 +332,9 @@ pub unsafe extern "C" fn dae_devices_json(out: *mut c_char, capacity: usize) -> 
     guard(|| {
         #[cfg(windows)]
         let devices = crate::windows::devices()?;
-        #[cfg(not(windows))]
+        #[cfg(all(target_os = "linux", feature = "pipewire-backend"))]
+        let devices = crate::pipewire_backend::devices()?;
+        #[cfg(not(any(windows, all(target_os = "linux", feature = "pipewire-backend"))))]
         let devices: Vec<crate::output::DeviceInfo> = Vec::new();
         let s = serde_json::to_string(&devices).map_err(|e| e.to_string())?;
         Ok(copy_text(&s, out, capacity))
@@ -372,7 +374,9 @@ pub unsafe extern "C" fn dae_open_exclusive(
             engine.last_stream = StreamStatus::default();
             #[cfg(windows)]
             let opened = crate::windows::start(device_id, requested);
-            #[cfg(not(windows))]
+            #[cfg(all(target_os = "linux", feature = "pipewire-backend"))]
+            let opened = crate::pipewire_backend::start(device_id, requested);
+            #[cfg(not(any(windows, all(target_os = "linux", feature = "pipewire-backend"))))]
             let opened: Result<(SharedQueue, JoinHandle<()>), String> = {
                 let _ = (device_id, requested);
                 Err(
@@ -620,7 +624,9 @@ pub unsafe extern "C" fn dae_capabilities_json(
             let dsp_active = e.dsp.is_active();
             let eq_bands_applied = e.dsp.realised_bands(e.dsp_rate());
             let value = json!({
-                "abi_version":1,"hardware_output_available":cfg!(windows),
+                "abi_version":1,
+                "hardware_output_available":cfg!(windows) || cfg!(all(target_os = "linux", feature = "pipewire-backend")),
+                "output_backend":if cfg!(windows) {"wasapi"} else if cfg!(all(target_os = "linux", feature = "pipewire-backend")) {"pipewire"} else {"none"},
                 "supported_decoders":["aac-lc","flac","ogg-opus-family-0","pcm"],
                 "channel_limit":2,"stream":stream,"track":e.decoder.as_ref().map(|d|&d.info),
                 "output_capability_scope":"only the initialized stream format is confirmed; no exhaustive device format list",
@@ -688,7 +694,7 @@ mod tests {
             assert!(dae_last_error(std::ptr::null_mut(), 0) > 1);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(feature = "pipewire-backend")))]
     #[test]
     fn unsupported_platform_is_honest() {
         let id = dae_init();

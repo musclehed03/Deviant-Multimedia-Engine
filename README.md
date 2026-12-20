@@ -9,9 +9,9 @@ audio output, with a C ABI and native local-file decode. No UI, installer,
 network calls, telemetry, accounts, or Flow-Tube code. A future Tauri host can
 load this library; no host integration is included here. Linux (PipeWire) and
 Android are the target platforms going forward; WASAPI exclusive output is the
-existing legacy Windows backend. Hardware output still only exists in the
-WASAPI backend; on Linux it reports unavailable — no PipeWire backend exists
-yet.
+existing legacy Windows backend. Linux hardware output exists behind the
+non-default `pipewire-backend` Cargo feature; without that feature Linux
+builds still report hardware output unavailable.
 
 ## Build and test
 
@@ -30,9 +30,38 @@ Outputs: `target/release/deviant_audio_engine.dll` and its import library on
 Windows, `libdeviant_audio_engine.so` on Linux. The public header is
 [include/deviant_audio_engine.h](include/deviant_audio_engine.h). Use matching
 host/DLL architectures. Linux builds support decoding and mock tests; hardware
-output reports unavailable. Cargo downloads dependencies at build time; the
-engine itself performs no network activity. After fetching dependencies, use
+output reports unavailable unless the `pipewire-backend` feature is enabled.
+Cargo downloads dependencies at build time; the engine itself performs no
+network activity. After fetching dependencies, use
 `cargo build --locked --offline --release` for an offline build.
+
+### PipeWire backend (Linux)
+
+The `pipewire-backend` feature compiles the Linux output backend
+([src/pipewire_backend.rs](src/pipewire_backend.rs)): real PipeWire sink
+enumeration, shared (never exclusive) playback streams, and
+`"output_backend": "pipewire"` in the capabilities JSON with
+`hardware_output_available` true. It needs the system PipeWire
+development files and a C toolchain for the sys-crate bindgen step:
+
+```sh
+apt install libpipewire-0.3-dev libspa-0.2-dev clang
+```
+
+then:
+
+```sh
+cargo build --locked --release --features pipewire-backend
+cargo test --locked --all-targets --features pipewire-backend
+cargo clippy --locked --all-targets --features pipewire-backend -- -D warnings
+cargo build --locked --release --features pipewire-backend --example pipewire_playback
+```
+
+`examples/pipewire_playback.rs` lists sinks, selects with
+`--device <number|exact id|exact name|substring>`, plays the generated tone
+plus the committed FLAC fixture through the public FFI, and prints stream
+status JSON at open and after drain. With no `--device` it plays to the
+server default sink, so it runs headless against a virtual/null sink.
 
 CI in [.github/workflows/ci.yml](.github/workflows/ci.yml) runs format, lint,
 unit/mock tests, release builds and an exported C ABI smoke test on both Windows
@@ -55,9 +84,14 @@ committed FLAC fixture through the existing engine APIs.
   packed 24, PCM16 and PCM32 as needed. Only successful exclusive initialization
   marks the stream exclusive. Rate and channel count never silently change.
 * Exclusive denied, busy, unsupported format, unplug, driver failure and event
-  timeout return an error or mark the stream inactive with an error. The engine
-  never opens shared mode. The caller may choose a different device/rate or a
+  timeout return an error or mark the stream inactive with an error. The WASAPI
+  backend never opens shared mode. The caller may choose a different device/rate or a
   different output engine after seeing the failure.
+* On Linux with `pipewire-backend`, output is shared only: the stream reports
+  `exclusive: false` always, and a failed open returns the error through the
+  status/`dae_last_error` pattern and opens nothing. Rate and channel count
+  are never changed silently; representations may fall back per the same
+  negotiation order.
 * Supported engine layouts are mono/stereo, 8–384 kHz, PCM16/24/32 and float32.
   These bounds are not a claim about any particular device. Capabilities expose
   only the actual negotiated stream format, not an exhaustive device format

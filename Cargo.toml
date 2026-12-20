@@ -9,12 +9,28 @@ description = "Standalone Rust engine for native decoding and audio output; Linu
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+# Linux PipeWire output. Non-default so plain builds work anywhere
+# with no PipeWire dev files (Windows CI, headerless Linux). Enabling
+# it on Linux needs libpipewire-0.3 dev files plus a C toolchain for
+# the sys-crate bindgen step (see README).
+pipewire-backend = ["dep:pipewire"]
+
 [dependencies]
 ogg = "0.9"
 opus-decoder = "0.1.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 symphonia = { version = "0.5.5", default-features = false, features = ["aac", "flac", "isomp4", "ogg", "pcm", "wav"] }
+# Unconditional (not target-gated) so the feature resolver never sees
+# a missing dep on other platforms; it is only *built* when the
+# feature is enabled, so default builds need no system libraries.
+pipewire = { version = "0.10", optional = true, features = ["v0_3_44"] }
+
+[[example]]
+name = "pipewire_playback"
+required-features = ["pipewire-backend"]
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.24"
