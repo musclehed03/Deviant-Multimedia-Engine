@@ -3,6 +3,7 @@
 //! not alias other pointer arguments. No Rust allocation crosses the ABI.
 use crate::{
     decode::{self, NativeDecoder},
+    dsp::{BandSpec, BandType, DspProcessor, REFERENCE_SAMPLE_RATE},
     output::{Format, SharedQueue, StreamStatus},
 };
 use serde::{Deserialize, Serialize};
@@ -115,7 +116,26 @@ fn parse_mix_plan(s: &str) -> Result<MixPlan, String> {
     Ok(plan)
 }
 
-#[derive(Default)]
+impl EqBandType {
+    /// Flow's `hasGain`: true only for PEAK, LOW_SHELF, HIGH_SHELF.
+    fn has_gain(self) -> bool {
+        matches!(
+            self,
+            EqBandType::Peak | EqBandType::LowShelf | EqBandType::HighShelf
+        )
+    }
+    fn dsp_type(self) -> BandType {
+        match self {
+            EqBandType::Peak => BandType::Peak,
+            EqBandType::LowShelf => BandType::LowShelf,
+            EqBandType::HighShelf => BandType::HighShelf,
+            EqBandType::LowPass => BandType::LowPass,
+            EqBandType::HighPass => BandType::HighPass,
+            EqBandType::Notch => BandType::Notch,
+        }
+    }
+}
+
 struct Engine {
     queue: Option<SharedQueue>,
     worker: Option<JoinHandle<()>>,
@@ -124,6 +144,73 @@ struct Engine {
     eq: Option<EqCurve>,
     gain_db: Option<f64>,
     mix_plan: Option<MixPlan>,
+    dsp: DspProcessor,
+}
+impl Default for Engine {
+    fn default() -> Self {
+        Self {
+            queue: None,
+            worker: None,
+            decoder: None,
+            last_stream: StreamStatus::default(),
+            eq: None,
+            gain_db: None,
+            mix_plan: None,
+            dsp: DspProcessor::new(),
+        }
+    }
+}
+impl Engine {
+    /// Sample rate DSP coefficients are designed against: the live
+    /// stream rate when a stream exists, else the last known rate,
+    /// else Flow's 48 kHz reference.
+    fn dsp_rate(&self) -> u32 {
+        self.queue
+            .as_ref()
+            .and_then(|q| {
+                q.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .status
+                    .format
+                    .map(|f| f.sample_rate)
+            })
+            .or_else(|| self.last_stream.format.map(|f| f.sample_rate))
+            .unwrap_or(REFERENCE_SAMPLE_RATE)
+    }
+    /// Recompute DSP coefficients from the stored curve + gain,
+    /// keeping delay state so plan changes do not click.
+    fn rebuild_dsp(&mut self) {
+        let bands: Vec<BandSpec> = self
+            .eq
+            .as_ref()
+            .map(|c| {
+                c.bands
+                    .iter()
+                    .map(|b| BandSpec {
+                        band_type: b.band_type.dsp_type(),
+                        frequency: b.frequency,
+                        gain_db: b.gain,
+                        q: b.q,
+                        enabled: b.enabled,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let preamp = self.eq.as_ref().map_or(0.0, |c| c.preamp);
+        let channels = self
+            .queue
+            .as_ref()
+            .and_then(|q| {
+                q.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .status
+                    .format
+                    .map(|f| f.channels as usize)
+            })
+            .unwrap_or(2);
+        self.dsp
+            .set_curve(preamp, &bands, self.gain_db, self.dsp_rate(), channels);
+    }
 }
 impl Engine {
     fn close(&mut self) {
@@ -333,12 +420,32 @@ pub unsafe extern "C" fn dae_feed_frames(
         }
         let pcm = std::slice::from_raw_parts(samples, sample_count);
         with_engine(id, |e| {
-            e.queue
-                .as_ref()
-                .ok_or("no output stream")?
-                .lock()
-                .map_err(|_| "output queue poisoned".to_string())?
-                .feed(pcm, rate, channels)
+            // The DSP block path: every frame batch is processed
+            // (preamp -> EQ bands -> gain) before it reaches the
+            // queue, so the mock queue and the legacy WASAPI worker
+            // (which pulls via Queue::render) both observe processed
+            // audio. Identity plans skip the copy entirely:
+            // bit-transparent, no arithmetic on samples at all.
+            // Non-finite inputs are replaced with silence by the
+            // processor, so they can neither poison delay state nor
+            // trip the queue's finite-PCM check.
+            if e.dsp.is_active() && e.queue.is_some() {
+                let mut block = pcm.to_vec();
+                e.dsp.process(&mut block, rate, channels as usize);
+                e.queue
+                    .as_ref()
+                    .ok_or("no output stream")?
+                    .lock()
+                    .map_err(|_| "output queue poisoned".to_string())?
+                    .feed(&block, rate, channels)
+            } else {
+                e.queue
+                    .as_ref()
+                    .ok_or("no output stream")?
+                    .lock()
+                    .map_err(|_| "output queue poisoned".to_string())?
+                    .feed(pcm, rate, channels)
+            }
         })
     })
 }
@@ -429,7 +536,8 @@ pub unsafe extern "C" fn dae_resample(
 }
 /// # Safety
 /// `json_utf8_ptr` must address a NUL-terminated UTF-8 JSON EQ curve document.
-/// Stores the validated plan on the handle; no DSP is applied to audio.
+/// Stores the validated plan on the handle and recomputes DSP
+/// coefficients, keeping delay state so the change does not click.
 #[no_mangle]
 pub unsafe extern "C" fn dae_apply_eq_json(id: u64, json_utf8_ptr: *const c_char) -> i32 {
     status(|| {
@@ -437,13 +545,15 @@ pub unsafe extern "C" fn dae_apply_eq_json(id: u64, json_utf8_ptr: *const c_char
         let curve = parse_eq_curve(&s)?;
         with_engine(id, |e| {
             e.eq = Some(curve);
+            e.rebuild_dsp();
             Ok(())
         })
     })
 }
 /// # Safety
 /// `json_utf8_ptr` must address a NUL-terminated UTF-8 JSON gain document.
-/// Stores the validated plan on the handle; no DSP is applied to audio.
+/// Stores the validated plan on the handle and recomputes DSP
+/// coefficients, keeping delay state so the change does not click.
 #[no_mangle]
 pub unsafe extern "C" fn dae_set_gain_json(id: u64, json_utf8_ptr: *const c_char) -> i32 {
     status(|| {
@@ -451,6 +561,7 @@ pub unsafe extern "C" fn dae_set_gain_json(id: u64, json_utf8_ptr: *const c_char
         let gain = parse_gain(&s)?;
         with_engine(id, |e| {
             e.gain_db = Some(gain);
+            e.rebuild_dsp();
             Ok(())
         })
     })
@@ -485,9 +596,29 @@ pub unsafe extern "C" fn dae_capabilities_json(
                 .map(|q| q.lock().unwrap_or_else(|p| p.into_inner()).snapshot())
                 .unwrap_or_else(|| e.last_stream.clone());
             let eq_band_count = e.eq.as_ref().map_or(0, |c| c.bands.len());
+            // Flat/identity under Flow's `hasGain` rule: preamp 0 and
+            // no active bands. Gain types (PEAK, LOW_SHELF, HIGH_SHELF)
+            // are active iff enabled AND gain != 0; LOW_PASS, HIGH_PASS,
+            // NOTCH are active iff enabled, gain accepted and ignored.
             let eq_flat = e.eq.as_ref().is_none_or(|c| {
-                c.preamp == 0.0 && c.bands.iter().filter(|b| b.enabled).all(|b| b.gain == 0.0)
+                c.preamp == 0.0
+                    && !c
+                        .bands
+                        .iter()
+                        .any(|b| b.enabled && (!b.band_type.has_gain() || b.gain != 0.0))
             });
+            // HONESTY (Build 2): dsp_active is true only when a
+            // non-identity curve/gain is stored AND the processor is
+            // installed in the block path. The processor sits in
+            // dae_feed_frames unconditionally, so this is the stored
+            // non-identity state; flat/absent plans report false.
+            // eq_bands_applied counts active bands actually realised
+            // at the current sample rate (stored active minus
+            // Nyquist-skipped; zero gain skips only gain types). The
+            // mix plan stays a stored record only; it never affects
+            // dsp_active.
+            let dsp_active = e.dsp.is_active();
+            let eq_bands_applied = e.dsp.realised_bands(e.dsp_rate());
             let value = json!({
                 "abi_version":1,"hardware_output_available":cfg!(windows),
                 "supported_decoders":["aac-lc","flac","ogg-opus-family-0","pcm"],
@@ -502,10 +633,8 @@ pub unsafe extern "C" fn dae_capabilities_json(
                     "eq_flat":eq_flat,
                     "gain_db":e.gain_db,
                     "mix_plan":e.mix_plan,
-                    // HONESTY: this build only stores and validates EQ/gain/mix
-                    // plans; no DSP is applied to audio, so dsp_active is
-                    // ALWAYS false.
-                    "dsp_active":false
+                    "dsp_active":dsp_active,
+                    "eq_bands_applied":eq_bands_applied
                 }
             });
             Ok(copy_text(&value.to_string(), out, capacity))
@@ -653,7 +782,10 @@ mod tests {
         let v = caps(id);
         assert_eq!(v["seam"]["eq_band_count"], 2);
         assert_eq!(v["seam"]["eq_flat"], false);
-        assert_eq!(v["seam"]["dsp_active"], false);
+        // Build 2: a non-flat stored plan means the feed-path
+        // processor is engaged.
+        assert_eq!(v["seam"]["dsp_active"], true);
+        assert_eq!(v["seam"]["eq_bands_applied"], 2);
         assert_eq!(dae_shutdown(id), 0);
     }
     #[test]
@@ -742,16 +874,32 @@ mod tests {
         assert_eq!(v["seam"]["eq_flat"], true);
         assert!(v["seam"]["gain_db"].is_null());
         assert!(v["seam"]["mix_plan"].is_null());
+        // Flat: gain-type bands at gain 0 plus a disabled band.
         assert_eq!(
             apply(
                 id,
                 r#"{"preamp": 0.0, "bands": [
-                {"frequency": 100.0, "gain": 0.0, "q": 1.0, "type": "LOW_PASS"},
+                {"frequency": 1000.0, "gain": 0.0, "q": 1.0, "type": "PEAK"},
                 {"frequency": 5000.0, "gain": 6.0, "q": 1.0, "type": "PEAK", "enabled": false}]}"#
             ),
             0
         );
         assert_eq!(caps(id)["seam"]["eq_flat"], true);
+        assert_eq!(caps(id)["seam"]["dsp_active"], false);
+        assert_eq!(caps(id)["seam"]["eq_bands_applied"], 0);
+        // Non-gain types ignore gain: an enabled LOW_PASS at gain 0
+        // (exactly what Flow stores) is active, never flat.
+        assert_eq!(
+            apply(
+                id,
+                r#"{"preamp": 0.0, "bands": [
+                {"frequency": 100.0, "gain": 0.0, "q": 1.0, "type": "LOW_PASS"}]}"#
+            ),
+            0
+        );
+        assert_eq!(caps(id)["seam"]["eq_flat"], false);
+        assert_eq!(caps(id)["seam"]["dsp_active"], true);
+        assert_eq!(caps(id)["seam"]["eq_bands_applied"], 1);
         assert_eq!(
             apply(
                 id,
@@ -761,6 +909,24 @@ mod tests {
             0
         );
         assert_eq!(caps(id)["seam"]["eq_flat"], false);
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn seam_eq_low_pass_only_at_zero_gain_is_active() {
+        // Real Flow seam shape: LP bands always arrive with gain 0.
+        let id = dae_init();
+        assert_eq!(
+            apply(
+                id,
+                r#"{"preamp": 0.0, "bands": [
+                {"frequency": 1000.0, "gain": 0.0, "q": 0.7071, "type": "LOW_PASS"}]}"#
+            ),
+            0
+        );
+        let v = caps(id);
+        assert_eq!(v["seam"]["eq_flat"], false);
+        assert_eq!(v["seam"]["dsp_active"], true);
+        assert_eq!(v["seam"]["eq_bands_applied"], 1);
         assert_eq!(dae_shutdown(id), 0);
     }
     #[test]
@@ -808,16 +974,169 @@ mod tests {
         assert_eq!(dae_shutdown(id), 0);
     }
     #[test]
-    fn seam_dsp_active_always_false() {
+    fn seam_dsp_active_reflects_stored_non_identity() {
         let id = dae_init();
+        // Nothing stored: no processing to claim.
         assert_eq!(caps(id)["seam"]["dsp_active"], false);
+        assert_eq!(caps(id)["seam"]["eq_bands_applied"], 0);
+        // Non-flat curve: processor engaged.
         assert_eq!(apply(id, VALID_EQ), 0);
-        assert_eq!(set_gain(id, r#"{"gain_db": 3.0}"#), 0);
+        assert_eq!(caps(id)["seam"]["dsp_active"], true);
+        assert_eq!(caps(id)["seam"]["eq_bands_applied"], 2);
+        // Gain alone (no curve) is also real processing.
+        let id2 = dae_init();
+        assert_eq!(set_gain(id2, r#"{"gain_db": 3.0}"#), 0);
+        assert_eq!(caps(id2)["seam"]["dsp_active"], true);
+        assert_eq!(caps(id2)["seam"]["eq_bands_applied"], 0);
+        // Flat curve + zero gain: identity, nothing claimed.
+        let id3 = dae_init();
         assert_eq!(
-            set_mix(id, r#"{"duration_ms": 250, "curve": "EQUAL_GAIN"}"#),
+            apply(
+                id3,
+                r#"{"preamp": 0.0, "bands": [
+                {"frequency": 1000.0, "gain": 0.0, "q": 1.0, "type": "PEAK"}]}"#
+            ),
             0
         );
-        assert_eq!(caps(id)["seam"]["dsp_active"], false);
+        assert_eq!(set_gain(id3, r#"{"gain_db": 0.0}"#), 0);
+        assert_eq!(caps(id3)["seam"]["dsp_active"], false);
+        assert_eq!(caps(id3)["seam"]["eq_bands_applied"], 0);
+        // The mix plan stays a stored record only: it never
+        // engages DSP on its own.
+        assert_eq!(
+            set_mix(id3, r#"{"duration_ms": 250, "curve": "EQUAL_GAIN"}"#),
+            0
+        );
+        assert_eq!(caps(id3)["seam"]["dsp_active"], false);
+        assert_eq!(dae_shutdown(id), 0);
+        assert_eq!(dae_shutdown(id2), 0);
+        assert_eq!(dae_shutdown(id3), 0);
+    }
+    fn mock_queue(sample_rate: u32, channels: u16) -> crate::output::SharedQueue {
+        let queue = crate::output::Queue::new(Format {
+            sample_rate,
+            channels,
+            container_bits: 16,
+            valid_bits: 16,
+            float: false,
+        });
+        queue.lock().unwrap().status.active = true;
+        queue
+    }
+    fn queued_samples(id: u64) -> Vec<f32> {
+        with_engine(id, |e| {
+            Ok(e.queue
+                .as_ref()
+                .expect("queue injected")
+                .lock()
+                .unwrap()
+                .samples
+                .iter()
+                .copied()
+                .collect())
+        })
+        .unwrap()
+    }
+    #[test]
+    fn seam_feed_path_applies_eq_and_stays_transparent_when_flat() {
+        let id = dae_init();
+        with_engine(id, |e| {
+            e.queue = Some(mock_queue(48000, 2));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            apply(
+                id,
+                r#"{"preamp": 0.0, "bands": [
+                {"frequency": 1000.0, "gain": 6.0, "q": 1.0, "type": "PEAK"}]}"#
+            ),
+            0
+        );
+        assert_eq!(caps(id)["seam"]["eq_bands_applied"], 1);
+        let frames = 48000usize;
+        let mut input = vec![0.0f32; frames * 2];
+        for f in 0..frames {
+            let s = (0.4 * (2.0 * std::f64::consts::PI * 1000.0 * f as f64 / 48000.0).sin()) as f32;
+            input[f * 2] = s;
+            input[f * 2 + 1] = s;
+        }
+        unsafe {
+            assert_eq!(
+                dae_feed_frames(id, input.as_ptr(), input.len(), 48000, 2),
+                0
+            );
+        }
+        let queued = queued_samples(id);
+        assert_eq!(queued.len(), input.len());
+        let tail = &queued[queued.len() / 2..];
+        let dry = &input[input.len() / 2..];
+        let rms = |v: &[f32]| {
+            10.0 * (v.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / v.len() as f64)
+                .log10()
+        };
+        let boost = rms(tail) - rms(dry);
+        assert!((boost - 6.0).abs() < 0.5, "{boost}");
+        assert_eq!(dae_close_stream(id), 0);
+        // Flat plan on a fresh engine: queued frames are bit-identical.
+        let id2 = dae_init();
+        with_engine(id2, |e| {
+            e.queue = Some(mock_queue(48000, 2));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            apply(
+                id2,
+                r#"{"preamp": 0.0, "bands": [
+                {"frequency": 1000.0, "gain": 0.0, "q": 1.0, "type": "PEAK"}]}"#
+            ),
+            0
+        );
+        unsafe {
+            assert_eq!(
+                dae_feed_frames(id2, input.as_ptr(), input.len(), 48000, 2),
+                0
+            );
+        }
+        assert_eq!(queued_samples(id2), input);
+        assert_eq!(dae_shutdown(id), 0);
+        assert_eq!(dae_shutdown(id2), 0);
+    }
+    #[test]
+    fn seam_nyquist_skip_reported_and_unprocessed() {
+        let id = dae_init();
+        with_engine(id, |e| {
+            e.queue = Some(mock_queue(32000, 2));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            apply(
+                id,
+                r#"{"preamp": 0.0, "bands": [
+                {"frequency": 19000.0, "gain": 6.0, "q": 1.0, "type": "PEAK"}]}"#
+            ),
+            0
+        );
+        // Stored non-identity, so dsp_active holds, but nothing is
+        // realised at 32 kHz.
+        assert_eq!(caps(id)["seam"]["dsp_active"], true);
+        assert_eq!(caps(id)["seam"]["eq_bands_applied"], 0);
+        let frames = 3200usize;
+        let mut input = vec![0.0f32; frames * 2];
+        for f in 0..frames {
+            let s = (0.4 * (2.0 * std::f64::consts::PI * 1000.0 * f as f64 / 32000.0).sin()) as f32;
+            input[f * 2] = s;
+            input[f * 2 + 1] = s;
+        }
+        unsafe {
+            assert_eq!(
+                dae_feed_frames(id, input.as_ptr(), input.len(), 32000, 2),
+                0
+            );
+        }
+        assert_eq!(queued_samples(id), input);
         assert_eq!(dae_shutdown(id), 0);
     }
     #[test]
