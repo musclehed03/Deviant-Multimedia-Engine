@@ -72,6 +72,36 @@ For the interactive Windows USB DAC playback check, see [TESTING.md](TESTING.md)
 It lists devices, opens exclusive output and plays a generated tone plus the
 committed FLAC fixture through the existing engine APIs.
 
+## Proof loop (GATE 2)
+
+This is the Designer Core-Engine joining contract gate: Lumi-Core Engine
+v1.0.0 (frozen rev `18d30d02eb6bf93d243086ce396b1029d1cb6763`) measurably
+verifies that DME's DSP applied a claimed EQ curve — and rejects the same
+claim when the processing was not applied.
+
+What it proves: an 8 s broadband white-noise signal (48 kHz stereo, real
+energy in all 31 ISO bands) is analyzed dry, run through DME's
+`DspProcessor` with LOW_SHELF 200 Hz +4 dB / PEAK 1000 Hz +6 dB /
+HIGH_SHELF 8000 Hz -5 dB (preamp 0, master gain 0), and analyzed again.
+The claim is the analytic magnitude response of DME's own designed biquads
+at each ISO band center, summed across bands — derived from the filter
+math, never hand-tuned. `verify_eq_upgrade` must return verified for the
+wet run and unverified for a flat (no-curve) negative control.
+
+Run it with:
+
+```sh
+cargo run --locked --example proof_loop
+```
+
+Exit code is 0 only when the wet run verifies AND the flat control is
+rejected. `tests/proof_loop.rs` mirrors the same logic as a CI
+integration test.
+
+Note: `lumi-core` is a dev-dependency for verification only. The shipped
+library never links it; that link belongs to the Designer Core-Engine
+assembly, not to DME alone.
+
 ## Output behavior
 
 * Active render endpoints are enumerated by stable endpoint ID and friendly

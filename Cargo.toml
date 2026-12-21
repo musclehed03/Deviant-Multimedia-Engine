@@ -38,5 +38,12 @@ required-features = ["pipewire-backend"]
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.24"
 
+[dev-dependencies]
+# GATE 2 proof-loop verification only (Designer Core-Engine joining contract).
+# Dev-only: the shipped library must not link lumi-core; that link belongs to
+# the Designer Core-Engine assembly, not to DME alone. Pinned to the frozen
+# Lumi-Core Engine v1.0.0 rev.
+lumi-core = { git = "https://github.com/musclehed03/Lumi-Core-Engine", rev = "18d30d02eb6bf93d243086ce396b1029d1cb6763" }
+
 [profile.release]
 panic = "unwind"

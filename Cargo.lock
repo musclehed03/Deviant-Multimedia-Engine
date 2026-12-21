@@ -177,6 +177,7 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 name = "deviant-audio-engine"
 version = "0.1.0"
 dependencies = [
+ "lumi-core",
  "ogg",
  "opus-decoder",
  "pipewire",
@@ -338,6 +339,11 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "lumi-core"
+version = "1.0.0"
+source = "git+https://github.com/musclehed03/Lumi-Core-Engine?rev=18d30d02eb6bf93d243086ce396b1029d1cb6763#18d30d02eb6bf93d243086ce396b1029d1cb6763"
 
 [[package]]
 name = "memchr"

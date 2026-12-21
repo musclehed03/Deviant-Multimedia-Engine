@@ -38,7 +38,14 @@ windowfunctions 0.1.1 (MIT), plus build-only proc-macro2/quote/syn
 autocfg (Apache-2.0 OR MIT). Exact versions are pinned in Cargo.lock.
 
 Other direct dependencies: serde and serde_json (MIT OR Apache-2.0), wasapi
-(MIT). Cargo.lock pins the full dependency graph. Include upstream license and
+(MIT). Cargo.lock pins the full dependency graph.
+
+Verification-only dev-dependency (never shipped, never linked into the
+library): `lumi-core` 1.0.0 (MIT OR Apache-2.0) from
+`https://github.com/musclehed03/Lumi-Core-Engine`, pinned to frozen rev
+`18d30d02eb6bf93d243086ce396b1029d1cb6763`. It drives
+`examples/proof_loop.rs` and `tests/proof_loop.rs` (GATE 2 proof loop) and
+belongs to the Designer Core-Engine assembly, not to DME alone. Include upstream license and
 notice texts and corresponding source as required when distributing binaries.
 Codec patent licensing (including AAC) depends on jurisdiction and distribution;
 this repository does not establish patent clearance.
