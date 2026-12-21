@@ -32,7 +32,10 @@ DAE_API int32_t dae_open_exclusive(uint64_t handle, const char *device_id,
 DAE_API int32_t dae_close_stream(uint64_t handle);
 /* Interleaved float PCM; count is SAMPLES (frames * channels). All-or-nothing
  * enqueue. On queue-full retry the same buffer after output consumes data.
- * The queue holds two seconds. Rate/channels must match negotiated output. */
+ * The queue holds two seconds. A fed rate differing from the output rate
+ * (same channel count) converts through the streaming resampler, as does any
+ * feed while a mix plan with tempo_ratio != 1.0 is stored. While a crossfade
+ * is active the input is the incoming track, mixed against the queued tail. */
 DAE_API int32_t dae_feed_frames(uint64_t handle, const float *samples,
     size_t sample_count, uint32_t rate, uint16_t channels);
 DAE_API int32_t dae_decode_open(uint64_t handle, const char *local_path);
@@ -62,10 +65,26 @@ DAE_API size_t dae_capabilities_json(uint64_t handle, char *out, size_t capacity
 DAE_API int32_t dae_apply_eq_json(uint64_t handle, const char *json_utf8_ptr);
 /* Gain: {"gain_db": <-24..24>}. */
 DAE_API int32_t dae_set_gain_json(uint64_t handle, const char *json_utf8_ptr);
-/* Mix plan record (nothing is executed): {"duration_ms": <u64, >0>,
+/* Mix plan record: {"duration_ms": <u64, >0>,
  * "curve": "EQUAL_POWER"|"EQUAL_GAIN"|"LINEAR",
- * "tempo_ratio": <optional 0.5..2.0>}. */
+ * "tempo_ratio": <optional 0.5..2.0>}. Storing a plan does not start
+ * anything; dae_begin_crossfade executes the crossfade, and a stored
+ * tempo_ratio != 1.0 stretches every feed through the streaming
+ * resampler (turntable-style: speed and pitch coupled, never
+ * pitch-preserving time-stretch). Replacing the plan cancels any
+ * live crossfade. */
 DAE_API int32_t dae_set_mix_plan_json(uint64_t handle, const char *json_utf8_ptr);
+/* Execute the stored mix plan as a crossfade: the overlap is
+ * duration_ms at the current stream rate under the stored curve, and
+ * later dae_feed_frames input is the incoming track. 0 = started.
+ * -1 + dae_last_error when no plan is stored, a crossfade is already
+ * active, or no stream format is known yet. Query progress via the
+ * capabilities "seam"."mix" object. */
+DAE_API int32_t dae_begin_crossfade(uint64_t handle);
+/* Drain the installed streaming resampler's tail into the queue and
+ * return the frames flushed; 0 when no resampler is installed or the
+ * tail is empty, -1 + dae_last_error on error. */
+DAE_API int64_t dae_resample_flush(uint64_t handle);
 #ifdef __cplusplus
 }
 #endif

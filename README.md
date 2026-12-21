@@ -99,8 +99,11 @@ committed FLAC fixture through the existing engine APIs.
 
 PCM enters a bounded two-second interleaved float32 queue. Integer output is
 rounded, clipped and packed with valid bits aligned to the most significant
-container bits. There is no volume control, dither, DSP, automatic remixing or
-implicit sample-rate conversion. Float conversion and integer quantization can
+container bits. Stored EQ/gain plans process in the feed path, mismatched
+feed rates (or a stored tempo) convert through the streaming resampler, and a
+started mix plan crossfades the incoming feed against the queued tail; there
+is no volume control, dither, automatic remixing beyond the started crossfade,
+or silent conversion. Float conversion and integer quantization can
 change samples; end-to-end delivery is reported as **unverified**.
 
 ## Decode and sample rates
@@ -129,6 +132,34 @@ the requested decoder choice, with its GPL combination and redistribution
 obligations flagged in [THIRD_PARTY.md](THIRD_PARTY.md), along with AAC patent
 questions and the Opus implementation's maturity/precision limits. Review that
 file before binary distribution. The engine's license is [GPLv3](LICENSE).
+
+## Mix execution and turntable tempo
+
+Mix plans no longer sit idle. Store one with `dae_set_mix_plan_json`
+(`duration_ms`, `curve`, optional `tempo_ratio`), then start it with
+`dae_begin_crossfade`: the overlap is `duration_ms` at the current stream
+rate, and every later `dae_feed_frames` call is the incoming track. The
+engine mixes the incoming head against the queued tail in place — sample for
+sample under the stored curve — and appends the rest normally. Gain laws are
+plain amplitude math: Linear and EqualGain ramp `1-t`/`t`, EqualPower follows
+`cos`/`sin` for constant power.
+
+Tempo is resampler-ratio tempo, turntable-style: while a plan with
+`tempo_ratio != 1.0` is stored, every feed converts at
+`(source_rate * tempo_ratio) -> stream_rate`, so matched rates still pass
+through the streaming sinc resampler and output shrinks or grows by the
+ratio. Speed and pitch move together; nothing here is pitch-preserving
+time-stretch, and no doc, comment, or JSON claims otherwise. The
+capabilities `resample` object reports the applied `tempo_ratio` (1.0 when
+none), and the `seam` object carries live `mix` state: whether a crossfade
+is active, its curve and duration, the frames actually mixed so far, and
+`0.0..=1.0` progress.
+
+End-of-stream needs one extra call: `dae_resample_flush` drains the
+resampler's buffered tail into the queue and returns the frames flushed (0
+when there is nothing to drain). Replacing the mix plan mid-crossfade
+cancels the fade and reports inactive; closing the stream clears it. A short
+queue completes the fade early and reports the frames actually mixed.
 
 ## C ABI v1 usage
 

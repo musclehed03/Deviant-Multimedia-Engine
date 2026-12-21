@@ -4,6 +4,7 @@
 use crate::{
     decode::{self, NativeDecoder},
     dsp::{BandSpec, BandType, DspProcessor, REFERENCE_SAMPLE_RATE},
+    mix::{Crossfader, MixCurve},
     output::{Format, SharedQueue, StreamStatus},
     resample::StreamingResampler,
 };
@@ -48,14 +49,6 @@ fn eq_enabled_default() -> bool {
 struct EqCurve {
     preamp: f64,
     bands: Vec<EqBand>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum MixCurve {
-    EqualPower,
-    EqualGain,
-    Linear,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -137,6 +130,51 @@ impl EqBandType {
     }
 }
 
+/// Live crossfade execution state (Build 5). While `fader` is
+/// `Some`, `dae_feed_frames` input is the incoming track and is
+/// mixed against the queued tail at absolute queue positions
+/// (`base_frames - total .. base_frames`, saturated at zero).
+/// `overlap_frames`/`progress` keep the running count while active
+/// and the final actual count after completion or cancel, so hosts
+/// can query what really mixed; the curve reports null once
+/// inactive so no stale transition is ever shown.
+struct MixExec {
+    fader: Option<Crossfader>,
+    curve: Option<MixCurve>,
+    duration_ms: Option<u64>,
+    base_frames: u64,
+    overlap_frames: u64,
+    progress: f64,
+}
+impl MixExec {
+    fn blank() -> Self {
+        Self {
+            fader: None,
+            curve: None,
+            duration_ms: None,
+            base_frames: 0,
+            overlap_frames: 0,
+            progress: 0.0,
+        }
+    }
+    fn active(&self) -> bool {
+        self.fader.is_some()
+    }
+    fn cancel(&mut self) {
+        // Keep overlap_frames/progress as the final actual count;
+        // the transition itself must not survive.
+        self.fader = None;
+        self.curve = None;
+        self.duration_ms = None;
+    }
+    fn sync_report(&mut self) {
+        if let Some(f) = &self.fader {
+            self.overlap_frames = f.done_frames();
+            self.progress = f.progress();
+        }
+    }
+}
+
 struct Engine {
     queue: Option<SharedQueue>,
     worker: Option<JoinHandle<()>>,
@@ -146,10 +184,13 @@ struct Engine {
     gain_db: Option<f64>,
     mix_plan: Option<MixPlan>,
     dsp: DspProcessor,
+    mix: MixExec,
     /// Streaming sinc resampler. Present only while a non-identity
-    /// rate conversion is really in the feed path (source rate !=
-    /// negotiated output rate, channels equal). Matched rates take
-    /// exactly the pre-Build-4 path with no resampler involved.
+    /// conversion is really in the feed path: the effective input
+    /// rate (`source_rate * tempo_ratio` when a tempo is stored,
+    /// else the source rate) differs from the negotiated output
+    /// rate with equal channel counts. Matched rates with no tempo
+    /// take exactly the pre-Build-4 path with no resampler involved.
     resampler: Option<StreamingResampler>,
 }
 impl Default for Engine {
@@ -163,6 +204,7 @@ impl Default for Engine {
             gain_db: None,
             mix_plan: None,
             dsp: DspProcessor::new(),
+            mix: MixExec::blank(),
             resampler: None,
         }
     }
@@ -223,7 +265,10 @@ impl Engine {
     fn close(&mut self) {
         // Closing discards queued audio and any sub-chunk remainder
         // buffered in the resampler: the stream stops immediately.
+        // Any live crossfade is cleared with its report, so a reopen
+        // never resumes a stale transition.
         self.resampler = None;
+        self.mix = MixExec::blank();
         if let Some(q) = &self.queue {
             q.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
         }
@@ -417,6 +462,105 @@ pub extern "C" fn dae_close_stream(id: u64) -> i32 {
         })
     })
 }
+/// Mix one converted incoming block against the queued tail at the
+/// absolute overlap position, appending the unconsumed remainder.
+///
+/// The overlap region is fixed at `dae_begin_crossfade` time as
+/// `[base - total, base)` in queue frames (saturated at zero), so
+/// block splits cannot move it: feeding the whole overlap in one
+/// call or in irregular pieces mixes the same frames with the same
+/// gains. The mixed frames replace the queued tail in place; the
+/// rest of the block appends through the normal queue path.
+///
+/// Short reality: when the queue holds fewer frames than the
+/// remaining overlap, only what exists is mixed and the crossfade
+/// completes early; the reported overlap is the frames actually
+/// mixed, never the requested number. Capacity is pre-checked so a
+/// full queue fails before anything mutates (all-or-nothing per
+/// feed). A drained tail (live render consumed it) completes early
+/// the same way. All queue access happens under one lock here; the
+/// engine lock serialises feeds against each other.
+fn feed_incoming(
+    e: &mut Engine,
+    queue: &SharedQueue,
+    post: &[f32],
+    out_rate: u32,
+    out_channels: u16,
+) -> Result<(), String> {
+    let ch = out_channels as usize;
+    let (total, remaining, region_pos) = match e.mix.fader.as_ref() {
+        Some(fader) => {
+            let total = fader.total_frames();
+            let start = e.mix.base_frames.saturating_sub(total);
+            (
+                total,
+                fader.remaining(),
+                start.saturating_add(fader.done_frames()),
+            )
+        }
+        None => {
+            queue
+                .lock()
+                .map_err(|_| "output queue poisoned".to_string())?
+                .feed(post, out_rate, out_channels)?;
+            return Ok(());
+        }
+    };
+    if remaining == 0 {
+        e.mix.sync_report();
+        e.mix.cancel();
+        queue
+            .lock()
+            .map_err(|_| "output queue poisoned".to_string())?
+            .feed(post, out_rate, out_channels)?;
+        return Ok(());
+    }
+    let incoming_frames = (post.len() / ch) as u64;
+    let mut q = queue
+        .lock()
+        .map_err(|_| "output queue poisoned".to_string())?;
+    // Re-derived under the queue lock: a live worker may have
+    // rendered (popped) the front concurrently.
+    let queued_frames = (q.samples.len() / ch) as u64;
+    let available = queued_frames.saturating_sub(region_pos);
+    let take = (remaining.min(incoming_frames).min(available)) as usize;
+    let rest = &post[take * ch..];
+    // All-or-nothing: the remainder must fit before the tail is touched.
+    let capacity = out_rate as usize * ch * 2;
+    if q.samples.len() + rest.len() > capacity {
+        return Err("queue full; retry after output consumes frames".into());
+    }
+    if take > 0 {
+        let outgoing: Vec<f32> = q
+            .samples
+            .iter()
+            .skip(region_pos as usize * ch)
+            .take(take * ch)
+            .copied()
+            .collect();
+        let mut mixed = Vec::with_capacity(take * ch);
+        let fader = e.mix.fader.as_mut().expect("crossfade still active");
+        let got = fader.process(&outgoing, &post[..take * ch], &mut mixed)?;
+        debug_assert_eq!(got, take);
+        let base = region_pos as usize * ch;
+        for (i, s) in mixed.iter().enumerate() {
+            q.samples[base + i] = *s;
+        }
+    }
+    // The normal queue path re-validates rate/channels/finiteness
+    // for the appended remainder.
+    q.feed(rest, out_rate, out_channels)?;
+    e.mix.sync_report();
+    // Natural completion, or the queue ran out of tail to mix:
+    // deactivate but keep the final actual count for queries.
+    let done = e.mix.fader.as_ref().map_or(0, |f| f.done_frames());
+    let queue_limited = available < remaining && available <= incoming_frames;
+    if done >= total || queue_limited {
+        e.mix.cancel();
+    }
+    Ok(())
+}
+
 /// # Safety
 /// `samples` must address `sample_count` readable f32 values, including for zero
 /// length. The memory must not be mutated concurrently.
@@ -444,13 +588,24 @@ pub unsafe extern "C" fn dae_feed_frames(
             // processor, so they can neither poison delay state nor
             // trip the queue's finite-PCM check.
             //
-            // Rate conversion (Build 4) sits in this path ONLY when
-            // the fed rate differs from the negotiated output rate
-            // with equal channel counts: DSP runs first at the source
-            // rate, then the streaming sinc resampler converts to the
-            // output rate. Matched rates take exactly the path above
-            // with no resampler involved, and channel mismatches keep
-            // the historical queue error (never silently converted).
+            // Rate conversion (Build 4, tempo-aware in Build 5) sits
+            // in this path when the EFFECTIVE input rate differs
+            // from the negotiated output rate with equal channel
+            // counts: DSP runs first at the source rate, then the
+            // streaming sinc resampler converts to the output rate.
+            // The effective rate is `source_rate * tempo_ratio` while
+            // a mix plan with tempo != 1.0 is stored, so tempo
+            // engages the resampler even when the rates match
+            // (turntable-style: speed and pitch coupled). Matched
+            // rates with no tempo take exactly the path above with no
+            // resampler involved, and channel mismatches keep the
+            // historical queue error (never silently converted).
+            //
+            // While a crossfade is active this feed is the INCOMING
+            // track: it runs through DSP + resampler as usual, then
+            // its head is mixed in place against the queued tail at
+            // the absolute overlap position while the remainder
+            // appends normally.
             let queue = e.queue.clone().ok_or("no output stream")?;
             let (out_rate, out_channels) = {
                 let q = queue
@@ -459,22 +614,7 @@ pub unsafe extern "C" fn dae_feed_frames(
                 let f = q.status.format.ok_or("no stream")?;
                 (f.sample_rate, f.channels)
             };
-            if rate == out_rate && channels == out_channels {
-                e.resampler = None;
-                if e.dsp.is_active() {
-                    let mut block = pcm.to_vec();
-                    e.dsp.process(&mut block, rate, channels as usize);
-                    queue
-                        .lock()
-                        .map_err(|_| "output queue poisoned".to_string())?
-                        .feed(&block, rate, channels)
-                } else {
-                    queue
-                        .lock()
-                        .map_err(|_| "output queue poisoned".to_string())?
-                        .feed(pcm, rate, channels)
-                }
-            } else if channels != out_channels {
+            if channels != out_channels {
                 // Not a rate conversion: today's exact behaviour and
                 // error, resampler untouched.
                 if e.dsp.is_active() {
@@ -483,41 +623,73 @@ pub unsafe extern "C" fn dae_feed_frames(
                     queue
                         .lock()
                         .map_err(|_| "output queue poisoned".to_string())?
-                        .feed(&block, rate, channels)
+                        .feed(&block, rate, channels)?;
                 } else {
                     queue
                         .lock()
                         .map_err(|_| "output queue poisoned".to_string())?
-                        .feed(pcm, rate, channels)
+                        .feed(pcm, rate, channels)?;
+                }
+                return Ok(());
+            }
+            let tempo = e.mix_plan.as_ref().and_then(|p| p.tempo_ratio);
+            // Effective resampler input rate: source stretched by the
+            // stored tempo. A 1.0 tempo (or none) is the identity, so
+            // matched rates stay resampler-free exactly as before.
+            let effective_in = match tempo {
+                Some(t) if t != 1.0 => (f64::from(rate) * t).round() as u32,
+                _ => rate,
+            };
+            if pcm.len() % channels as usize != 0 {
+                return Err("invalid interleaved PCM".into());
+            }
+            // DSP first at the source rate, then conversion to the
+            // output rate; either stage may legitimately emit zero
+            // frames for a small block (sub-chunk buffering).
+            let mut converted: Vec<f32>;
+            let post: &[f32] = if effective_in == out_rate {
+                e.resampler = None;
+                if e.dsp.is_active() {
+                    converted = pcm.to_vec();
+                    e.dsp.process(&mut converted, rate, channels as usize);
+                    &converted
+                } else {
+                    pcm
                 }
             } else {
                 let key_ok = matches!(&e.resampler, Some(r)
-                    if r.input_rate() == rate
+                    if r.input_rate() == effective_in
                         && r.output_rate() == out_rate
                         && r.channels() == channels as usize
                         && r.is_active());
                 if !key_ok {
-                    e.resampler = Some(StreamingResampler::new(rate, out_rate, channels as usize)?);
+                    e.resampler = Some(StreamingResampler::new(
+                        effective_in,
+                        out_rate,
+                        channels as usize,
+                    )?);
                 }
                 let resampler = e.resampler.as_mut().expect("resampler just installed");
-                // An empty conversion result (sub-chunk buffering) feeds
-                // nothing; Queue::feed accepts the empty slice.
                 if e.dsp.is_active() {
                     let mut block = pcm.to_vec();
                     e.dsp.process(&mut block, rate, channels as usize);
-                    let converted = resampler.process_block(&block)?;
-                    queue
-                        .lock()
-                        .map_err(|_| "output queue poisoned".to_string())?
-                        .feed(&converted, out_rate, out_channels)
+                    converted = resampler.process_block(&block)?;
                 } else {
-                    let converted = resampler.process_block(pcm)?;
-                    queue
-                        .lock()
-                        .map_err(|_| "output queue poisoned".to_string())?
-                        .feed(&converted, out_rate, out_channels)
+                    converted = resampler.process_block(pcm)?;
                 }
+                &converted
+            };
+            if e.mix.active() {
+                feed_incoming(e, &queue, post, out_rate, out_channels)?;
+            } else {
+                // An empty conversion result (sub-chunk buffering)
+                // feeds nothing; Queue::feed accepts the empty slice.
+                queue
+                    .lock()
+                    .map_err(|_| "output queue poisoned".to_string())?
+                    .feed(post, out_rate, out_channels)?;
             }
+            Ok(())
         })
     })
 }
@@ -646,7 +818,11 @@ pub unsafe extern "C" fn dae_set_gain_json(id: u64, json_utf8_ptr: *const c_char
 }
 /// # Safety
 /// `json_utf8_ptr` must address a NUL-terminated UTF-8 JSON mix plan document.
-/// Stores the validated plan record on the handle; nothing is executed.
+/// Stores the validated plan record on the handle. A plan swap cancels
+/// any live crossfade first (the report keeps the frames actually
+/// mixed so far and goes inactive): a stale transition must never
+/// survive a new plan. The stored tempo keeps applying to later
+/// feeds until the next swap.
 #[no_mangle]
 pub unsafe extern "C" fn dae_set_mix_plan_json(id: u64, json_utf8_ptr: *const c_char) -> i32 {
     status(|| {
@@ -654,9 +830,104 @@ pub unsafe extern "C" fn dae_set_mix_plan_json(id: u64, json_utf8_ptr: *const c_
         let plan = parse_mix_plan(&s)?;
         with_engine(id, |e| {
             e.mix_plan = Some(plan);
+            if e.mix.active() {
+                e.mix.sync_report();
+                e.mix.cancel();
+            }
             Ok(())
         })
     })
+}
+/// Begin executing the stored mix plan as a crossfade: the overlap
+/// is `duration_ms` at the current stream rate using the stored
+/// curve. From the next feed on, `dae_feed_frames` input is the
+/// incoming track, mixed against the queued tail in place. Errors
+/// (return -1 with `dae_last_error`, nothing started) when no mix
+/// plan is stored, a crossfade is already active, or no stream
+/// format is known yet (no successful open/feed to derive
+/// rate+channels from); the engine never guesses a format.
+#[no_mangle]
+pub extern "C" fn dae_begin_crossfade(id: u64) -> i32 {
+    status(|| {
+        with_engine(id, |e| {
+            let plan = e.mix_plan.clone().ok_or("no mix plan stored")?;
+            if e.mix.active() {
+                return Err("crossfade already active".into());
+            }
+            let format = e
+                .queue
+                .as_ref()
+                .and_then(|q| q.lock().unwrap_or_else(|p| p.into_inner()).status.format)
+                .or(e.last_stream.format)
+                .ok_or("no stream format known; open or feed a stream first")?;
+            // Overlap in output frames. Exact integer product-then-
+            // divide; saturates instead of wrapping on absurd plans.
+            let total = ((plan.duration_ms as u128 * format.sample_rate as u128) / 1000)
+                .min(u64::MAX as u128) as u64;
+            let fader = Crossfader::new(total, plan.curve, format.channels as usize)?;
+            let base = e
+                .queue
+                .as_ref()
+                .map(|q| {
+                    q.lock().unwrap_or_else(|p| p.into_inner()).samples.len() as u64
+                        / format.channels as u64
+                })
+                .unwrap_or(0);
+            e.mix.fader = Some(fader);
+            e.mix.curve = Some(plan.curve);
+            e.mix.duration_ms = Some(plan.duration_ms);
+            e.mix.base_frames = base;
+            e.mix.overlap_frames = 0;
+            e.mix.progress = 0.0;
+            Ok(())
+        })
+    })
+}
+/// Drain the installed streaming resampler's tail into the queue
+/// through the normal post-resample path and return the frames
+/// flushed. Returns 0 when no resampler is installed or the tail is
+/// empty. Returns -1 with `dae_last_error` on error (invalid
+/// handle, poisoned queue, undeliverable tail). This closes the
+/// Build 4 gap: without it the buffered tail never reaches the
+/// queue. A flushed tail appends normally and never participates
+/// in crossfade tail-mixing; crossfade state is left untouched.
+#[no_mangle]
+pub extern "C" fn dae_resample_flush(id: u64) -> i64 {
+    match catch_unwind(AssertUnwindSafe(|| -> Result<i64, String> {
+        with_engine(id, |e| {
+            let tail = match e.resampler.as_mut() {
+                Some(r) => r.flush()?,
+                None => return Ok(0),
+            };
+            if tail.is_empty() {
+                return Ok(0);
+            }
+            let queue = e.queue.clone().ok_or("no output stream")?;
+            let (out_rate, out_channels) = {
+                let q = queue
+                    .lock()
+                    .map_err(|_| "output queue poisoned".to_string())?;
+                let f = q.status.format.ok_or("no stream")?;
+                (f.sample_rate, f.channels)
+            };
+            let frames = tail.len() / out_channels as usize;
+            queue
+                .lock()
+                .map_err(|_| "output queue poisoned".to_string())?
+                .feed(&tail, out_rate, out_channels)?;
+            Ok(frames as i64)
+        })
+    })) {
+        Ok(Ok(n)) => n,
+        Ok(Err(err)) => {
+            set_error(&err);
+            -1
+        }
+        Err(_) => {
+            set_error("internal panic caught at C ABI boundary");
+            -1
+        }
+    }
 }
 /// # Safety
 /// `out` must be null or writable for `capacity` bytes.
@@ -700,7 +971,12 @@ pub unsafe extern "C" fn dae_capabilities_json(
             // Build 4: queryable resampler state for host controls.
             // `active` is true ONLY while a non-identity conversion is
             // really in the feed path. When inactive the rates report
-            // the stream's real rate and latency is 0.
+            // the stream's real rate and latency is 0. Build 5 adds
+            // `tempo_ratio`: the stored plan's ratio (1.0 when none),
+            // i.e. what the resampler keys on as
+            // `(source_rate * tempo_ratio) -> stream_rate`. Tempo is
+            // resampler-ratio tempo (turntable-style: speed and pitch
+            // coupled), never pitch-preserving time-stretch.
             let (resample_active, resample_in, resample_out, resample_latency) = match &e.resampler
             {
                 Some(r) if r.is_active() => {
@@ -722,6 +998,11 @@ pub unsafe extern "C" fn dae_capabilities_json(
                     (false, sr, sr, 0)
                 }
             };
+            let tempo_ratio = e
+                .mix_plan
+                .as_ref()
+                .and_then(|p| p.tempo_ratio)
+                .unwrap_or(1.0);
             let value = json!({
                 "abi_version":1,
                 "hardware_output_available":cfg!(windows) || cfg!(all(target_os = "linux", feature = "pipewire-backend")),
@@ -739,13 +1020,21 @@ pub unsafe extern "C" fn dae_capabilities_json(
                     "gain_db":e.gain_db,
                     "mix_plan":e.mix_plan,
                     "dsp_active":dsp_active,
-                    "eq_bands_applied":eq_bands_applied
+                    "eq_bands_applied":eq_bands_applied,
+                    "mix":{
+                        "active":e.mix.active(),
+                        "curve":e.mix.curve,
+                        "duration_ms":e.mix.duration_ms,
+                        "overlap_frames":e.mix.overlap_frames,
+                        "progress":e.mix.progress
+                    }
                 },
                 "resample":{
                     "active":resample_active,
                     "input_rate":resample_in,
                     "output_rate":resample_out,
-                    "latency_frames":resample_latency
+                    "latency_frames":resample_latency,
+                    "tempo_ratio":tempo_ratio
                 }
             });
             Ok(copy_text(&value.to_string(), out, capacity))
@@ -1299,8 +1588,8 @@ mod tests {
         let queued = queued_samples(id);
         let queued_frames = queued.len() / 2;
         // Full conversion lands near 48000 frames; the sub-chunk
-        // remainder stays buffered in the resampler (no FFI flush in
-        // this build), so accept anything past 46000.
+        // remainder stays buffered in the resampler until
+        // dae_resample_flush, so accept anything past 46000.
         assert!(
             (46000..=48000).contains(&queued_frames),
             "queued {queued_frames}"
@@ -1366,10 +1655,323 @@ mod tests {
             set_mix(id, r#"{"duration_ms": 100, "curve": "LINEAR"}"#),
             -1
         );
+        assert_eq!(dae_begin_crossfade(id), -1);
+        assert_eq!(dae_resample_flush(id), -1);
         unsafe {
             assert_eq!(dae_apply_eq_json(id, std::ptr::null()), -1);
             assert_eq!(dae_set_gain_json(id, std::ptr::null()), -1);
             assert_eq!(dae_set_mix_plan_json(id, std::ptr::null()), -1);
         }
+    }
+    fn begin(id: u64) -> i32 {
+        dae_begin_crossfade(id)
+    }
+    fn flush(id: u64) -> i64 {
+        dae_resample_flush(id)
+    }
+    fn feed(id: u64, samples: &[f32], rate: u32, channels: u16) -> i32 {
+        unsafe { dae_feed_frames(id, samples.as_ptr(), samples.len(), rate, channels) }
+    }
+    fn mix_caps(v: &serde_json::Value) -> (bool, serde_json::Value, serde_json::Value, u64, f64) {
+        let m = &v["seam"]["mix"];
+        (
+            m["active"].as_bool().unwrap(),
+            m["curve"].clone(),
+            m["duration_ms"].clone(),
+            m["overlap_frames"].as_u64().unwrap(),
+            m["progress"].as_f64().unwrap(),
+        )
+    }
+    fn const_stereo(frames: usize, value: f32) -> Vec<f32> {
+        vec![value; frames * 2]
+    }
+    #[test]
+    fn begin_crossfade_errors_and_reports() {
+        // No plan stored: honest error, nothing started.
+        let id = dae_init();
+        assert_eq!(begin(id), -1);
+        // Plan stored but no stream format known: error, no guessing.
+        assert_eq!(
+            set_mix(id, r#"{"duration_ms": 100, "curve": "EQUAL_POWER"}"#),
+            0
+        );
+        assert_eq!(begin(id), -1);
+        let (active, curve, duration, overlap, progress) = mix_caps(&caps(id));
+        assert!(!active);
+        assert!(curve.is_null());
+        assert!(duration.is_null());
+        assert_eq!(overlap, 0);
+        assert_eq!(progress, 0.0);
+        assert_eq!(dae_shutdown(id), 0);
+        // With a stream: begin works once, then reports active.
+        let id = dae_init();
+        with_engine(id, |e| {
+            e.queue = Some(mock_queue(48000, 2));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(begin(id), -1);
+        assert_eq!(
+            set_mix(id, r#"{"duration_ms": 1000, "curve": "EQUAL_POWER"}"#),
+            0
+        );
+        assert_eq!(begin(id), 0);
+        let (active, curve, duration, overlap, progress) = mix_caps(&caps(id));
+        assert!(active);
+        assert_eq!(curve, "EQUAL_POWER");
+        assert_eq!(duration, 1000);
+        assert_eq!(overlap, 0);
+        assert_eq!(progress, 0.0);
+        // A second begin while active is an error.
+        assert_eq!(begin(id), -1);
+        assert!(mix_caps(&caps(id)).0);
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn crossfade_linear_mixes_queued_tail_in_place() {
+        let id = dae_init();
+        with_engine(id, |e| {
+            e.queue = Some(mock_queue(48000, 2));
+            Ok(())
+        })
+        .unwrap();
+        let track_a = const_stereo(9600, 0.5);
+        assert_eq!(feed(id, &track_a, 48000, 2), 0);
+        assert_eq!(set_mix(id, r#"{"duration_ms": 100, "curve": "LINEAR"}"#), 0);
+        assert_eq!(begin(id), 0);
+        // 100 ms at 48 kHz: 4800 overlap frames.
+        let track_b = const_stereo(9600, -0.5);
+        assert_eq!(feed(id, &track_b, 48000, 2), 0);
+        let (active, curve, duration, overlap, progress) = mix_caps(&caps(id));
+        assert!(!active);
+        assert!(curve.is_null());
+        assert!(duration.is_null());
+        assert_eq!(overlap, 4800);
+        assert!((progress - 1.0).abs() < 1e-12, "{progress}");
+        let queued = queued_samples(id);
+        assert_eq!(queued.len(), (9600 + 4800) * 2);
+        // Head of the queue is untouched track A.
+        assert!(queued[..9600].iter().all(|&x| x == 0.5));
+        // Overlap region matches the linear curve math exactly:
+        // 0.5*(1-t) - 0.5*t = 0.5 - t with t = (k+1)/4800.
+        for k in [0usize, 1, 2399, 2400, 4798, 4799] {
+            let t = (k as f64 + 1.0) / 4800.0;
+            let expected = 0.5 - t;
+            let l = queued[(4800 + k) * 2];
+            let r = queued[(4800 + k) * 2 + 1];
+            assert!((f64::from(l) - expected).abs() < 1e-6, "k={k} l={l}");
+            assert!((f64::from(r) - expected).abs() < 1e-6, "k={k} r={r}");
+            assert_eq!(l, r, "gains are identical per channel at k={k}");
+        }
+        // Midpoint lands on 0.5 - 0.5 = 0.0.
+        assert!(queued[(4800 + 2399) * 2].abs() < 1e-6);
+        // Remainder of B appends unmixed.
+        assert!(queued[9600 * 2..].iter().all(|&x| x == -0.5));
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn crossfade_split_feeds_match_single_feed() {
+        fn run(splits: &[usize]) -> Vec<f32> {
+            let id = dae_init();
+            with_engine(id, |e| {
+                e.queue = Some(mock_queue(48000, 2));
+                Ok(())
+            })
+            .unwrap();
+            // Deterministic non-constant signals on both sides.
+            let mut track_a = Vec::with_capacity(9600 * 2);
+            let mut track_b = Vec::with_capacity(9600 * 2);
+            for f in 0..9600usize {
+                let a = (f as f32 / 9600.0) * 0.8;
+                track_a.push(a);
+                track_a.push(-a * 0.5);
+                let b = (0.6 - f as f32 / 9600.0 * 0.6).clamp(-1.0, 1.0);
+                track_b.push(b);
+                track_b.push(((f * 7) as f32 / 9600.0).sin() * 0.5);
+            }
+            assert_eq!(feed(id, &track_a, 48000, 2), 0);
+            assert_eq!(
+                set_mix(id, r#"{"duration_ms": 100, "curve": "EQUAL_POWER"}"#),
+                0
+            );
+            assert_eq!(begin(id), 0);
+            let mut pos = 0usize;
+            for &frames in splits {
+                let take = frames.min(9600 - pos);
+                assert_eq!(feed(id, &track_b[pos * 2..(pos + take) * 2], 48000, 2), 0);
+                pos += take;
+            }
+            assert_eq!(pos, 9600);
+            let queued = queued_samples(id);
+            assert_eq!(dae_shutdown(id), 0);
+            queued
+        }
+        let whole = run(&[9600]);
+        let split = run(&[100, 7, 1500, 333, 2000, 60, 6600]);
+        assert_eq!(whole.len(), split.len());
+        assert_eq!(whole, split);
+    }
+    #[test]
+    fn crossfade_short_queue_completes_early_with_actual_overlap() {
+        let id = dae_init();
+        with_engine(id, |e| {
+            e.queue = Some(mock_queue(48000, 2));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(feed(id, &const_stereo(100, 0.25), 48000, 2), 0);
+        assert_eq!(set_mix(id, r#"{"duration_ms": 100, "curve": "LINEAR"}"#), 0);
+        assert_eq!(begin(id), 0);
+        // Overlap wants 4800 frames; the queue holds 100.
+        assert_eq!(feed(id, &const_stereo(10000, -0.25), 48000, 2), 0);
+        let (active, _, _, overlap, progress) = mix_caps(&caps(id));
+        assert!(!active);
+        assert_eq!(overlap, 100, "reported overlap is what actually mixed");
+        assert!(
+            (progress - 100.0 / 4800.0).abs() < 1e-12,
+            "progress={progress}"
+        );
+        let queued = queued_samples(id);
+        assert_eq!(queued.len(), (100 + 9900) * 2);
+        for k in 0..100usize {
+            let t = (k as f64 + 1.0) / 4800.0;
+            let expected = 0.25 - 0.5 * t;
+            let got = queued[k * 2];
+            assert!((f64::from(got) - expected).abs() < 1e-6, "k={k}");
+        }
+        assert!(queued[100 * 2..].iter().all(|&x| x == -0.25));
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn crossfade_plan_swap_cancels_and_reports_inactive() {
+        let id = dae_init();
+        with_engine(id, |e| {
+            e.queue = Some(mock_queue(48000, 2));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(feed(id, &const_stereo(9600, 0.5), 48000, 2), 0);
+        assert_eq!(set_mix(id, r#"{"duration_ms": 100, "curve": "LINEAR"}"#), 0);
+        assert_eq!(begin(id), 0);
+        // Partial overlap: 1000 of 4800 frames.
+        assert_eq!(feed(id, &const_stereo(1000, -0.5), 48000, 2), 0);
+        let (active, _, _, overlap, _) = mix_caps(&caps(id));
+        assert!(active);
+        assert_eq!(overlap, 1000);
+        // Swapping the plan cancels; no stale transition survives.
+        assert_eq!(
+            set_mix(id, r#"{"duration_ms": 50, "curve": "EQUAL_GAIN"}"#),
+            0
+        );
+        let (active, curve, _, overlap, _) = mix_caps(&caps(id));
+        assert!(!active);
+        assert!(curve.is_null());
+        assert_eq!(overlap, 1000);
+        // The new plan can begin fresh from the grown queue.
+        assert_eq!(begin(id), 0);
+        assert!(mix_caps(&caps(id)).0);
+        assert_eq!(mix_caps(&caps(id)).3, 0);
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn tempo_matched_rates_engages_resampler_and_shrinks_output() {
+        let id = dae_init();
+        with_engine(id, |e| {
+            e.queue = Some(mock_queue(48000, 2));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            set_mix(
+                id,
+                r#"{"duration_ms": 100, "curve": "LINEAR", "tempo_ratio": 1.5}"#
+            ),
+            0
+        );
+        let v = caps(id);
+        assert_eq!(v["resample"]["active"], false);
+        assert_eq!(v["resample"]["tempo_ratio"], 1.5);
+        // One second of 440 Hz sine at the stream rate: tempo 1.5
+        // keys the resampler on 72000 -> 48000, so the same second
+        // of input must shrink toward two thirds of the frames.
+        let frames = 48000usize;
+        let mut input = Vec::with_capacity(frames * 2);
+        for f in 0..frames {
+            let s = (0.4 * (2.0 * std::f64::consts::PI * 440.0 * f as f64 / 48000.0).sin()) as f32;
+            input.push(s);
+            input.push(s);
+        }
+        assert_eq!(feed(id, &input, 48000, 2), 0);
+        let v = caps(id);
+        assert_eq!(v["resample"]["active"], true);
+        assert_eq!(v["resample"]["input_rate"], 72000);
+        assert_eq!(v["resample"]["output_rate"], 48000);
+        assert_eq!(v["resample"]["tempo_ratio"], 1.5);
+        assert!(v["resample"]["latency_frames"].as_u64().unwrap() > 0);
+        let before = queued_samples(id).len() / 2;
+        let first = flush(id);
+        assert!(first > 0, "flush must emit the tail");
+        let second = flush(id);
+        assert_eq!(second, 0, "tail is empty after one flush");
+        let total = queued_samples(id).len() / 2;
+        assert!(
+            (total as f64 - 32000.0).abs() <= 2.0,
+            "fed {frames}, queued+flushed {total} (before flush {before}, flushed {first})"
+        );
+        let queued = queued_samples(id);
+        assert!(queued.iter().all(|x| x.is_finite()));
+        assert!(queued.iter().any(|x| x.abs() > 0.1));
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn tempo_ratio_1_plan_leaves_resampler_inactive() {
+        let id = dae_init();
+        with_engine(id, |e| {
+            e.queue = Some(mock_queue(48000, 2));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            set_mix(
+                id,
+                r#"{"duration_ms": 100, "curve": "LINEAR", "tempo_ratio": 1.0}"#
+            ),
+            0
+        );
+        assert_eq!(feed(id, &const_stereo(4800, 0.3), 48000, 2), 0);
+        let v = caps(id);
+        assert_eq!(v["resample"]["active"], false);
+        assert_eq!(v["resample"]["tempo_ratio"], 1.0);
+        assert_eq!(queued_samples(id), const_stereo(4800, 0.3));
+        assert_eq!(dae_shutdown(id), 0);
+    }
+    #[test]
+    fn resample_flush_closes_the_build4_gap() {
+        let id = dae_init();
+        with_engine(id, |e| {
+            e.queue = Some(mock_queue(48000, 2));
+            Ok(())
+        })
+        .unwrap();
+        // Fresh engine with no resampler: flush is a 0, not an error.
+        assert_eq!(flush(id), 0);
+        // One second at 44.1 kHz into a 48 kHz stream.
+        let frames = 44100usize;
+        let mut input = Vec::with_capacity(frames * 2);
+        for f in 0..frames {
+            let s = (0.4 * (2.0 * std::f64::consts::PI * 1000.0 * f as f64 / 44100.0).sin()) as f32;
+            input.push(s);
+            input.push(s);
+        }
+        assert_eq!(feed(id, &input, 44100, 2), 0);
+        let first = flush(id);
+        assert!(first > 0, "converting feed must leave a tail");
+        assert_eq!(flush(id), 0);
+        let total = queued_samples(id).len() / 2;
+        assert!(
+            (total as f64 - 48000.0).abs() <= 2.0,
+            "exact Build 4 converted length, got {total}"
+        );
+        assert_eq!(dae_shutdown(id), 0);
     }
 }
