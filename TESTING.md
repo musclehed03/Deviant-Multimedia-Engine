@@ -1,5 +1,5 @@
 > Legacy note: this Windows USB DAC procedure is legacy. The engine (now
-> Deviant Multimedia Engine) is developed for Linux/Android going forward.
+> Deviant Multimedia Engine™) is developed for Linux/Android going forward.
 
 # Windows 11 USB DAC playback test (legacy)
 

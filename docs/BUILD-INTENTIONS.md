@@ -1,4 +1,4 @@
-# Build Intentions — Deviant Multimedia Engine
+# Build Intentions — Deviant Multimedia Engine™
 
 Recorded 2026-12-19 at Sonja's direction. These intentions bind every
 future batch in this repo and every host integration. They exist so

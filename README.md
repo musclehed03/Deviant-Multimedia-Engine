@@ -2,7 +2,7 @@
 
 [github.com/musclehed03](https://github.com/musclehed03) · [dollhousedeviants.com](https://dollhousedeviants.com)
 
-# Deviant Multimedia Engine
+# Deviant Multimedia Engine™
 
 Standalone GPL-3.0-only Rust `cdylib`/`rlib` engine for native decoding and
 audio output, with a C ABI and native local-file decode. No UI, installer,
@@ -74,7 +74,7 @@ committed FLAC fixture through the existing engine APIs.
 
 ## Proof loop (GATE 2)
 
-This is the Designer Core-Engine joining contract gate: Lumi-Core Engine
+This is the Designer Core-Engine™ joining contract gate: Lumi-Core Engine
 v1.0.0 (frozen rev `18d30d02eb6bf93d243086ce396b1029d1cb6763`) measurably
 verifies that DME's DSP applied a claimed EQ curve — and rejects the same
 claim when the processing was not applied.
